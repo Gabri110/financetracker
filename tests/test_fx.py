@@ -48,6 +48,37 @@ def test_missing_rate_is_flagged_not_silent(client, db, user_id):
     assert 'SEK' in page
 
 
+def test_ecb_sync_keeps_a_manual_rate(app, db):
+    db.execute("INSERT INTO exchange_rates (from_currency, to_currency, rate, provider) VALUES ('USD', 'EUR', 0.5, 'manual')")
+    db.commit()
+    with app.test_request_context():
+        ft.sync_rates_for_base(ft.get_db(), 'EUR')
+        ft.get_db().commit()
+    rows = dict(db.execute("SELECT from_currency, rate FROM exchange_rates WHERE to_currency = 'EUR'").fetchall())
+    assert rows['USD'] == 0.5
+    assert rows['GBP'] == 1.2  # the others still come from the ECB
+
+
+def test_a_manual_rate_entered_today_does_not_skip_the_ecb_sync(client, db, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ft, 'fetch_ecb_rates_for_base', lambda base: calls.append(base) or fake_fetch_rates(base))
+    client.post('/options/rates/update', data={'from_currency': 'USD', 'to_currency': 'EUR', 'rate': '0.5'})
+    client.get('/dashboard')
+    assert calls == ['EUR']
+
+
+def test_a_quote_without_currency_is_not_converted(app):
+    with app.test_request_context():
+        assert ft.convert_quote_to_holding_currency(ft.get_db(), 100, None, 'USD', 'EUR') == 100
+        assert ft.convert_quote_to_holding_currency(ft.get_db(), 100, '', 'GBP', 'EUR') == 100
+
+
+def test_a_quote_without_a_rate_is_refused_not_taken_one_to_one(app):
+    with app.test_request_context():
+        with pytest.raises(ValueError, match='exchange rate'):
+            ft.convert_quote_to_holding_currency(ft.get_db(), 100, 'JPY', 'EUR', 'EUR')
+
+
 @pytest.mark.parametrize('rate', ['nan', 'inf', '1e999', '-1', '0'])
 def test_manual_rate_rejects_non_finite_and_non_positive(client, db, rate):
     response = client.post('/options/rates/update', data={'from_currency': 'USD', 'to_currency': 'EUR', 'rate': rate})

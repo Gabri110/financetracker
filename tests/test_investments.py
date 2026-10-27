@@ -166,6 +166,35 @@ def test_mintos_latest_statement_is_chosen_by_date_not_name(app, db, user_id, tm
     assert plan['current_total_value'] == Decimal('103.00')
 
 
+def test_a_trade_without_a_rate_is_refused(client, db, user_id):
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'ETF', 10, 90, 90, currency='EUR')
+    client.post('/investments/operations/add', data={
+        'account_id': account_id, 'holding_id': holding_id, 'operation_type': 'buy',
+        'quantity': '1', 'price_per_unit': '15000', 'amount': '15000', 'currency': 'JPY',
+        'operation_date': f'{YEAR}-06-01',
+    })
+    row = db.execute('SELECT quantity, avg_cost FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()
+    assert (row['quantity'], row['avg_cost']) == (10, 90)
+    assert db.execute('SELECT COUNT(*) FROM investment_operations').fetchone()[0] == 0
+
+
+def test_a_reinvested_dividend_is_converted_to_the_holding_currency(client, db, user_id):
+    client.get('/dashboard')  # loads the (fake) ECB rates: 1 USD = 0.9 EUR
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'ETF', 10, 90, 90, currency='EUR')
+    client.post('/investments/operations/add', data={
+        'account_id': account_id, 'holding_id': holding_id, 'operation_type': 'dividend',
+        'is_reinvested': 'on', 'quantity': '0', 'price_per_unit': '100', 'amount': '100', 'currency': 'USD',
+        'operation_date': f'{YEAR}-06-01',
+    })
+    row = db.execute('SELECT quantity, avg_cost, current_price FROM investment_holdings WHERE id = ?',
+                     (holding_id,)).fetchone()
+    assert row['quantity'] == pytest.approx(11)
+    assert row['avg_cost'] == pytest.approx((10 * 90 + 90) / 11, abs=0.01)  # 100 USD = 90 EUR
+    assert row['current_price'] == pytest.approx(90)
+
+
 @pytest.mark.parametrize('value', ['nan', 'inf', '1e999'])
 def test_snapshot_rejects_non_finite_values(client, db, user_id, value):
     response = client.post('/investments/snapshots/add', data={

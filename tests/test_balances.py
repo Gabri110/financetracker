@@ -79,6 +79,18 @@ def test_transfer_across_currencies_converts_when_blank(client, db, user_id):
     assert balance(db, user_id, eur) == 134  # 100 USD at 0.9 + 44
 
 
+def test_cross_currency_transfer_without_a_rate_is_refused(client, db, user_id):
+    eur = make_account(db, user_id, name='EUR', currency='EUR')
+    yen = make_account(db, user_id, name='JPY', currency='JPY')  # the stubbed ECB has no JPY rate
+
+    response = add(client, account_id=eur, transaction_type='transfer', amount='100', to_account_id=yen)
+    assert response.status_code == 302
+    assert db.execute('SELECT COUNT(*) FROM transactions').fetchone()[0] == 0
+
+    add(client, account_id=eur, transaction_type='transfer', amount='100', to_account_id=yen, to_amount='16000')
+    assert balance(db, user_id, yen) == 16000
+
+
 def test_transfer_to_untracked_account_is_one_outgoing_leg(client, db, user_id):
     account_id = make_account(db, user_id)
     add(client, account_id=account_id, transaction_type='transfer', amount='25', to_account_id='')

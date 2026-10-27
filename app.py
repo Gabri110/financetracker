@@ -787,9 +787,10 @@ def ensure_daily_rates(db, base_currency):
     base_currency = normalize_currency(base_currency)
 
     # updated_at is CURRENT_TIMESTAMP (UTC), so compare against SQLite's UTC date too.
+    # Only ECB rows count: a rate entered by hand today must not skip the day's sync.
     has_today_rates = db.execute(
         '''SELECT 1 FROM exchange_rates
-           WHERE to_currency = ? AND date(updated_at) = date('now')
+           WHERE to_currency = ? AND provider = 'ecb' AND date(updated_at) = date('now')
            LIMIT 1''',
         (base_currency,),
     ).fetchone()
@@ -816,10 +817,12 @@ def sync_rates_for_base(db, base_currency):
 
     for from_currency, rate in rates.items():
         db.execute(
+            # A rate set by hand under Options stays until it is changed by hand.
             '''INSERT INTO exchange_rates (from_currency, to_currency, rate, provider, updated_at)
                VALUES (?, ?, ?, 'ecb', CURRENT_TIMESTAMP)
                ON CONFLICT(from_currency, to_currency)
-               DO UPDATE SET rate = excluded.rate, provider = excluded.provider, updated_at = CURRENT_TIMESTAMP''',
+               DO UPDATE SET rate = excluded.rate, provider = excluded.provider, updated_at = CURRENT_TIMESTAMP
+               WHERE COALESCE(exchange_rates.provider, '') != 'manual' ''',
             (from_currency, base_currency, rate),
         )
 
@@ -866,6 +869,22 @@ def get_conversion_rate(db, from_currency, to_currency):
             return rate / rates[(to_currency, pivot)]
 
     return None
+
+
+def required_conversion_rate(db, from_currency, to_currency):
+    """Rate for booking money across currencies (a transfer, a trade). Unlike
+    convert_amount, a missing rate is refused rather than taken as 1:1, because
+    the result is stored, not just displayed."""
+    if normalize_currency(from_currency) == normalize_currency(to_currency):
+        return 1.0
+    ensure_daily_rates(db, get_user_base_currency(current_user.id))
+    rate = get_conversion_rate(db, from_currency, to_currency)
+    if rate is None:
+        raise FormInputError(
+            f'No {normalize_currency(from_currency)} -> {normalize_currency(to_currency)} exchange rate yet. '
+            'Enter the converted amount yourself or add the rate under Options.'
+        )
+    return rate
 
 
 def convert_amount(db, amount, from_currency, to_currency):
@@ -1140,7 +1159,8 @@ def fetch_yahoo_price(identifier):
 
     return {
         'price': close_price,
-        'currency': normalize_currency(quote_currency),
+        # None, not EUR, when Yahoo doesn't say: fetch_market_price falls back on it.
+        'currency': normalize_currency(quote_currency) if quote_currency else None,
         'source': f'Yahoo ({query_symbol})',
     }
 
@@ -1190,17 +1210,24 @@ def fetch_market_price(identifier):
 
 
 def convert_quote_to_holding_currency(db, quote_price, quote_currency, holding_currency, base_currency):
+    # A quote with no currency (Stooq when Yahoo is unavailable) is taken as is:
+    # normalize_currency would call it EUR and "convert" a USD price.
+    if not (quote_currency or '').strip():
+        return float(quote_price)
     quote_currency = normalize_currency(quote_currency)
     holding_currency = normalize_currency(holding_currency)
 
-    if not quote_currency or quote_currency == holding_currency:
+    if quote_currency == holding_currency:
         return float(quote_price)
 
     if quote_currency not in SUPPORTED_CURRENCIES or holding_currency not in SUPPORTED_CURRENCIES:
         raise ValueError(f'Unsupported quote currency conversion {quote_currency} -> {holding_currency}.')
 
     ensure_daily_rates(db, base_currency)
-    return convert_amount(db, quote_price, quote_currency, holding_currency)
+    rate = get_conversion_rate(db, quote_currency, holding_currency)
+    if rate is None:
+        raise ValueError(f'No {quote_currency} -> {holding_currency} exchange rate; the price was not changed.')
+    return float(quote_price) * rate
 
 
 def detect_delimiter(sample_text):
@@ -3228,6 +3255,9 @@ def sync_all_investment_prices():
     updated = 0
     skipped = []
     failed = []
+    # Once, before the loop: a failed ECB fetch rolls back, which inside the loop
+    # would silently undo the prices already updated for earlier holdings.
+    ensure_daily_rates(db, base_currency)
 
     for holding in holdings:
         if holding['asset_class'] not in INVESTMENT_MARKET_SYNCABLE_CLASSES:
@@ -3399,7 +3429,7 @@ def add_investment_operation():
             old_qty = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES)
             old_avg = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
             # avg_cost/current_price are in the holding's currency; the trade may not be.
-            to_holding_fx = Decimal(str(convert_amount(db, 1, currency, holding['currency'])))
+            to_holding_fx = Decimal(str(required_conversion_rate(db, currency, holding['currency'])))
             price_in_holding_ccy = (price_per_unit * to_holding_fx).quantize(DECIMAL_MONEY_PLACES)
             new_price = trade_price_or_current(db, holding, operation_date, price_in_holding_ccy)
 
@@ -3474,14 +3504,20 @@ def add_investment_operation():
 
                 old_qty = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES)
                 old_avg = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
+                # Same as a buy: avg_cost/current_price are in the holding's currency, and a
+                # back-dated reinvest must not replace a newer price.
+                to_holding_fx = Decimal(str(required_conversion_rate(db, currency, holding['currency'])))
+                price_in_holding_ccy = (price_per_unit * to_holding_fx).quantize(DECIMAL_MONEY_PLACES)
+                amount_in_holding_ccy = (amount * to_holding_fx).quantize(DECIMAL_MONEY_PLACES)
                 extra_qty = (amount / price_per_unit).quantize(DECIMAL_QUANTITY_PLACES)
                 new_qty = (old_qty + extra_qty).quantize(DECIMAL_QUANTITY_PLACES)
-                new_avg = (((old_qty * old_avg) + amount) / new_qty).quantize(DECIMAL_MONEY_PLACES) if new_qty > 0 else Decimal('0')
+                new_avg = (((old_qty * old_avg) + amount_in_holding_ccy) / new_qty).quantize(DECIMAL_MONEY_PLACES) if new_qty > 0 else Decimal('0')
+                new_price = trade_price_or_current(db, holding, operation_date, price_in_holding_ccy)
                 db.execute(
                     '''UPDATE investment_holdings
                        SET quantity = ?, avg_cost = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
                        WHERE id = ? AND user_id = ?''',
-                    (float(new_qty), float(new_avg), float(price_per_unit), holding['id'], current_user.id),
+                    (float(new_qty), float(new_avg), float(new_price), holding['id'], current_user.id),
                 )
 
         elif operation_type == 'deposit':
@@ -3886,9 +3922,9 @@ def add_transaction():
                 return redirect(url_for('add_transaction'))
             to_amount = amount
             if to_account and normalize_currency(to_account['currency']) != normalize_currency(from_account['currency']):
-                # Blank = convert at the stored exchange rate.
+                # Blank = convert at the stored exchange rate (refused when there is none).
                 to_amount = abs(form_amount('to_amount', 'Amount received', default=0.0)) or round(
-                    convert_amount(db, amount, from_account['currency'], to_account['currency']), 2
+                    amount * required_conversion_rate(db, from_account['currency'], to_account['currency']), 2
                 )
             insert_transfer(db, current_user.id, from_account, to_account, amount, to_amount, {
                 'category_id': category_id, 'description': description, 'payee': payee, 'date': date,
