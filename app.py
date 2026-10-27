@@ -659,13 +659,25 @@ MIGRATIONS = [
 
 
 def run_migrations(db):
-    version = db.execute('PRAGMA user_version').fetchone()[0]
+    if db.execute('PRAGMA user_version').fetchone()[0] >= len(MIGRATIONS):
+        return
+    db.commit()
     for number, migration in enumerate(MIGRATIONS, start=1):
-        if number <= version:
-            continue
-        migration(db)
-        db.execute(f'PRAGMA user_version = {number}')
-        db.commit()
+        # Two gunicorn workers start together: take the write lock, then read the
+        # version again, so no migration runs twice (migration 7 would add the
+        # folded opening balances a second time). A failure leaves no half-done
+        # migration and the version unchanged.
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            if db.execute('PRAGMA user_version').fetchone()[0] >= number:
+                db.rollback()
+                continue
+            migration(db)
+            db.execute(f'PRAGMA user_version = {number}')
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
 
 
 def get_user_base_currency(user_id):

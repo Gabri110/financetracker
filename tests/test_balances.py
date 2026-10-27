@@ -1,6 +1,11 @@
 """Account balances: opening balance + income - expense + signed transfers."""
 import io
+import sqlite3
+import threading
+import time
 from decimal import Decimal
+
+import pytest
 
 import app as ft
 from tests.helpers import make_account
@@ -169,6 +174,74 @@ def test_migration_folds_synthetic_balance_rows(app, db, user_id):
     ]
     assert sorted(r[0] for r in db.execute('SELECT description FROM transactions')) == ['Coffee', 'Opening Balance']
     assert (balance(db, user_id, opened), balance(db, user_id, adjusted)) == (500, 35)
+
+
+def database_at_version_6_with_an_opening_balance_row(db, user_id):
+    account_id = db.execute(
+        "INSERT INTO accounts (user_id, name, account_type, currency, balance) VALUES (?, 'A', 'checking', 'EUR', 500)",
+        (user_id,),
+    ).lastrowid
+    db.execute(
+        '''INSERT INTO transactions (user_id, account_id, transaction_type, amount, description, date)
+           VALUES (?, ?, 'income', 500, 'Opening Balance', '2026-01-01')''',
+        (user_id, account_id),
+    )
+    db.commit()
+    db.execute('PRAGMA user_version = 6')
+    return account_id
+
+
+def test_concurrent_migrations_fold_the_opening_balance_once(app, db, user_id, monkeypatch):
+    account_id = database_at_version_6_with_an_opening_balance_row(db, user_id)
+    fold = ft.MIGRATIONS[6]
+
+    def slow_fold(connection):
+        fold(connection)
+        time.sleep(0.3)  # a wide window for the other worker
+
+    monkeypatch.setattr(ft, 'MIGRATIONS', [*ft.MIGRATIONS[:6], slow_fold])
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def worker():
+        connection = sqlite3.connect(app.config['DATABASE'], timeout=10)
+        connection.row_factory = sqlite3.Row
+        try:
+            barrier.wait()
+            ft.run_migrations(connection)
+        except Exception as exc:  # surfaced below
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert db.execute('SELECT opening_balance FROM accounts WHERE id = ?', (account_id,)).fetchone()[0] == 500
+    assert db.execute('PRAGMA user_version').fetchone()[0] == len(ft.MIGRATIONS)
+
+
+def test_a_failed_migration_is_rolled_back_and_retried_later(app, db, user_id, monkeypatch):
+    account_id = database_at_version_6_with_an_opening_balance_row(db, user_id)
+    fold = ft.MIGRATIONS[6]
+
+    def failing_fold(connection):
+        fold(connection)
+        raise RuntimeError('disk full')
+
+    monkeypatch.setattr(ft, 'MIGRATIONS', [*ft.MIGRATIONS[:6], failing_fold])
+    with pytest.raises(RuntimeError):
+        ft.run_migrations(db)
+    assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+    assert db.execute("SELECT COUNT(*) FROM transactions WHERE description = 'Opening Balance'").fetchone()[0] == 1
+
+    monkeypatch.setattr(ft, 'MIGRATIONS', [*ft.MIGRATIONS[:6], fold])
+    ft.run_migrations(db)
+    assert db.execute('SELECT opening_balance FROM accounts WHERE id = ?', (account_id,)).fetchone()[0] == 500
 
 
 def test_backup_round_trips_opening_balance_and_transfers(client, app, db, user_id, monkeypatch):
