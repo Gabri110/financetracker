@@ -5,17 +5,31 @@ finance.db
 *.db-shm
 *.db-journal
 *.db.bak*
+*.sqlite*
 !desktop/src-tauri/resources/demo.db
 *.zip
 instance/
+# Exports and statements saved next to the code
+/*.csv
+/*.xls
+/*.xlsx
+/*.pdf
 # Bank statements: every folder under data/raw and data/processed, including new banks
-# (bankinter, ing, myinvestor, ...)
+# (bankinter, ing, myinvestor, ...), and loose files dropped straight into them
+data/raw/*
+!data/raw/*/
 data/raw/*/**
 !data/raw/*/.gitkeep
+data/processed/*
+!data/processed/*/
 data/processed/*/**
 !data/processed/*/.gitkeep
-# Enable Banking private keys (Sync page) must never be committed
+# Credentials: Enable Banking private keys (Sync page), env files, pytr sessions
 *.pem
+*.key
+.env.*
+!.env.example
+.pytr/
 .DS_Store
 .claude/
 
