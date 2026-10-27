@@ -5210,11 +5210,13 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
 
             transaction_type = row['transaction_type']
             matched_category = categories_by_id.get(matched_category_id)
-            # Transfer-like categories force transfer type, but never downgrade a
-            # row the parser already marked as transfer.
+            # Transfer categories force transfer type, but never downgrade a row the
+            # parser already marked as transfer. The bank's own "transfers" label only
+            # decides when nothing matched: a rule mapping the payee to an expense
+            # category (rent paid by transfer) must keep it in expenses and budgets.
             if transaction_type != 'transfer' and (
                 (matched_category and matched_category['category_type'] == 'transfer')
-                or is_transfer_like_category(category_text)
+                or (not matched_category and is_transfer_like_category(category_text))
             ):
                 transaction_type = 'transfer'
 
@@ -6509,12 +6511,16 @@ def import_csv():
             if trans_type not in ('income', 'expense', 'transfer'):
                 trans_type = 'income' if amount >= 0 else 'expense'
 
-            matched_category_id = match_import_category(
+            rule_category_id = match_import_category(
                 current_user.id, rules, categories, description, payee, category_csv
-            ) or default_category_id
+            )
+            matched_category_id = rule_category_id or default_category_id
             matched_category = categories_by_id.get(matched_category_id)
-            # Transfer categories should be imported as transfer regardless of amount sign.
-            if (matched_category and matched_category['category_type'] == 'transfer') or is_transfer_like_category(category_csv):
+            # Transfer categories should be imported as transfer regardless of amount sign;
+            # a transfer-like CATEGORY text only when no rule or category name matched.
+            if (matched_category and matched_category['category_type'] == 'transfer') or (
+                not rule_category_id and is_transfer_like_category(category_csv)
+            ):
                 trans_type = 'transfer'
 
             id_transaction = cell('ID_TRANSACTION')

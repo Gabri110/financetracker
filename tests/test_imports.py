@@ -51,6 +51,33 @@ def test_bank_import_migrates_legacy_id(app, db, user_id):
     assert [r[0] for r in db.execute('SELECT id_transaction FROM transactions')] == ['rev_new']
 
 
+def test_an_expense_rule_beats_the_banks_transfers_label(app, db, user_id):
+    account_id = make_account(db, user_id)
+    add_rule(db, user_id, 'landlord', 'Housing', match_field='payee')
+    ft.upsert_bank_transactions(db, user_id, [
+        bank_row(account_id, '-800', category_text='transfers', payee='Landlord SL', description='Rent'),
+    ])
+    row = db.execute('SELECT category_id, transaction_type FROM transactions').fetchone()
+    assert (row['category_id'], row['transaction_type']) == (category_id(db, user_id, 'Housing'), 'expense')
+
+
+def test_the_banks_transfers_label_without_a_rule_is_still_a_transfer(app, db, user_id):
+    account_id = make_account(db, user_id)
+    db.execute("DELETE FROM categories WHERE user_id = ? AND category_type = 'transfer'", (user_id,))
+    db.commit()
+    ft.upsert_bank_transactions(db, user_id, [
+        bank_row(account_id, '-50', category_text='transfers', payee='Me', description='To savings'),
+    ])
+    assert db.execute('SELECT transaction_type FROM transactions').fetchone()[0] == 'transfer'
+
+
+def test_csv_import_expense_rule_beats_a_transfer_like_category(client, db, user_id):
+    account_id = make_account(db, user_id)
+    add_rule(db, user_id, 'landlord', 'Housing', match_field='payee')
+    upload_csv(client, account_id, 'DATE;AMOUNT;CATEGORY;DESCRIPTION;PAYEE\n01/02/2026;-800;transfers;Rent;Landlord SL\n')
+    assert db.execute('SELECT transaction_type FROM transactions').fetchone()[0] == 'expense'
+
+
 def upload_csv(client, account_id, text, encoding='utf-8', **form):
     data = {'file': (io.BytesIO(text.encode(encoding)), 'bank.CSV'), 'account_id': str(account_id),
             'skip_header': 'on', **form}
