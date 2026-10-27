@@ -1296,6 +1296,8 @@ def rows_to_csv_bytes(headers, rows):
 
 
 def csv_text_to_dict_rows(csv_text):
+    # Excel's "CSV UTF-8" starts with a BOM, which str.strip() keeps on the first header.
+    csv_text = (csv_text or '').lstrip('﻿')
     if not csv_text:
         return []
     delimiter = detect_delimiter(csv_text[:2000])
@@ -1303,7 +1305,9 @@ def csv_text_to_dict_rows(csv_text):
     rows = []
     for row in reader:
         normalized = {
-            str(k or '').strip().upper(): spreadsheet_unescape((v or '').strip()) for k, v in row.items()
+            str(k).strip().upper(): spreadsheet_unescape((v or '').strip()) for k, v in row.items()
+            # Fields beyond the header land under None as a list (a stray comma).
+            if k is not None
         }
         if any(value for value in normalized.values()):
             rows.append(normalized)
@@ -6528,12 +6532,18 @@ def export_full_zip():
         for row in tx_rows:
             grouped_transactions[row['ACCOUNT_NAME']].append(row)
 
+        used_names = set()
         for account_name, rows in grouped_transactions.items():
+            # "Revolut €" and "Revolut $" share a slug, and a repeated member name
+            # makes /import/full refuse the whole backup. Restore reads every
+            # transactions*.csv and takes the account from each row, so any name works.
             slug = slugify_filename(account_name)
-            archive.writestr(
-                f'transactions_{slug}.csv',
-                rows_to_csv_bytes(TRANSACTION_EXPORT_HEADERS, rows),
-            )
+            name, suffix = f'transactions_{slug}.csv', 1
+            while name in used_names:
+                suffix += 1
+                name = f'transactions_{slug}_{suffix}.csv'
+            used_names.add(name)
+            archive.writestr(name, rows_to_csv_bytes(TRANSACTION_EXPORT_HEADERS, rows))
 
         manifest = {
             'format_version': '1.0',
@@ -6656,7 +6666,7 @@ def import_categories_csv():
 
     db = get_db()
     try:
-        rows = csv_text_to_dict_rows(file.read().decode('utf-8'))
+        rows = csv_text_to_dict_rows(decode_uploaded_text(file.read()))
         _, inserted, updated = upsert_categories_from_rows(db, current_user.id, rows)
         db.commit()
         flash(f'Categories import complete: {inserted} inserted, {updated} updated.', 'success')
@@ -6680,7 +6690,7 @@ def import_rules_csv():
 
     db = get_db()
     try:
-        rows = csv_text_to_dict_rows(file.read().decode('utf-8'))
+        rows = csv_text_to_dict_rows(decode_uploaded_text(file.read()))
         categories = db.execute(
             'SELECT id, name, category_type FROM categories WHERE user_id = ?',
             (current_user.id,),
@@ -6742,16 +6752,16 @@ def import_full_package():
             check_backup_zip_limits(package)
 
             if 'accounts.csv' in package.namelist():
-                account_rows = csv_text_to_dict_rows(package.read('accounts.csv').decode('utf-8'))
+                account_rows = csv_text_to_dict_rows(decode_uploaded_text(package.read('accounts.csv')))
             if 'categories.csv' in package.namelist():
-                category_rows = csv_text_to_dict_rows(package.read('categories.csv').decode('utf-8'))
+                category_rows = csv_text_to_dict_rows(decode_uploaded_text(package.read('categories.csv')))
             if 'rules.csv' in package.namelist():
-                rule_rows = csv_text_to_dict_rows(package.read('rules.csv').decode('utf-8'))
+                rule_rows = csv_text_to_dict_rows(decode_uploaded_text(package.read('rules.csv')))
 
             for name in package.namelist():
                 lower_name = name.lower()
                 if lower_name.startswith('transactions') and lower_name.endswith('.csv'):
-                    transaction_rows.extend(csv_text_to_dict_rows(package.read(name).decode('utf-8')))
+                    transaction_rows.extend(csv_text_to_dict_rows(decode_uploaded_text(package.read(name))))
 
         elif filename.endswith('.xlsx'):
             raw = file.read()

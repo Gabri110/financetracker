@@ -155,6 +155,69 @@ def test_backup_restores_into_fresh_user(client, app, db, user_id, monkeypatch):
     assert [tuple(r) for r in accounts] == [('Card', 'credit', 1), ('Savings', 'savings', 2)]
 
 
+def register_second_user(app, monkeypatch):
+    monkeypatch.setitem(app.config, 'REGISTRATION_ENABLED', True)
+    other = app.test_client()
+    other.post('/register', data={'username': 'b', 'email': 'b@example.com',
+                                  'password': 'secret123', 'confirm_password': 'secret123'})
+    other.post('/login', data={'username': 'b', 'password': 'secret123'})
+    return other
+
+
+def test_full_backup_with_colliding_account_names_round_trips(client, app, db, user_id, monkeypatch):
+    for name, currency in (('Revolut €', 'EUR'), ('Revolut $', 'USD'), ('revolut', 'GBP')):
+        account_id = make_account(db, user_id, name=name, currency=currency)
+        client.post('/transactions/add', data={
+            'account_id': account_id, 'transaction_type': 'expense', 'amount': '5',
+            'description': f'Snack {currency}', 'payee': '', 'date': '2026-01-10',
+        })
+    payload = client.get('/export/full.zip').data
+    names = zipfile.ZipFile(io.BytesIO(payload)).namelist()
+    assert len(names) == len(set(names))
+
+    other = register_second_user(app, monkeypatch)
+    restore(other, payload)
+    other_id = db.execute("SELECT id FROM users WHERE username = 'b'").fetchone()['id']
+    restored = db.execute(
+        '''SELECT a.name, t.description FROM transactions t JOIN accounts a ON a.id = t.account_id
+           WHERE t.user_id = ? ORDER BY a.name''',
+        (other_id,),
+    ).fetchall()
+    assert [tuple(r) for r in restored] == [
+        ('Revolut $', 'Snack USD'), ('Revolut €', 'Snack EUR'), ('revolut', 'Snack GBP'),
+    ]
+
+
+def test_category_and_rule_csv_saved_by_excel_import(client, db, user_id):
+    categories = '﻿NAME,CATEGORY_TYPE,ICON,COLOR\nPets,expense,,#123456\nGym,expense,,#654321,stray\n'
+    client.post('/import/categories', data={'categories_file': (io.BytesIO(categories.encode('utf-8')), 'c.csv')},
+                content_type='multipart/form-data')
+    names = {row['name'] for row in db.execute('SELECT name FROM categories WHERE user_id = ?', (user_id,))}
+    assert {'Pets', 'Gym'} <= names
+
+    rules = '﻿PATTERN,CATEGORY_NAME,CATEGORY_TYPE,MATCH_FIELD,IS_REGEX,PRIORITY\nvet,Pets,expense,description,0,1\n'
+    client.post('/import/rules', data={'rules_file': (io.BytesIO(rules.encode('utf-8')), 'r.csv')},
+                content_type='multipart/form-data')
+    assert db.execute("SELECT COUNT(*) FROM category_rules WHERE user_id = ? AND pattern = 'vet'",
+                      (user_id,)).fetchone()[0] == 1
+
+
+def test_zip_backup_resaved_with_a_bom_restores(client, app, db, user_id, monkeypatch):
+    seed_backup_data(client, db, user_id)
+    original = zipfile.ZipFile(io.BytesIO(client.get('/export/full.zip').data))
+    resaved = io.BytesIO()
+    with zipfile.ZipFile(resaved, 'w') as archive:
+        for name in original.namelist():
+            data = original.read(name)
+            archive.writestr(name, b'\xef\xbb\xbf' + data if name.endswith('.csv') else data)
+
+    other = register_second_user(app, monkeypatch)
+    restore(other, resaved.getvalue())
+    other_id = db.execute("SELECT id FROM users WHERE username = 'b'").fetchone()['id']
+    assert db.execute('SELECT COUNT(*) FROM accounts WHERE user_id = ?', (other_id,)).fetchone()[0] == 2
+    assert db.execute('SELECT COUNT(*) FROM transactions WHERE user_id = ?', (other_id,)).fetchone()[0] == 3
+
+
 def add_rule(db, user_id, pattern, category, is_regex=0, match_field='description'):
     db.execute(
         'INSERT INTO category_rules (user_id, category_id, pattern, match_field, is_regex) VALUES (?, ?, ?, ?, ?)',
