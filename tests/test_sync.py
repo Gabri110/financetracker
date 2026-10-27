@@ -220,7 +220,9 @@ def test_open_banking_rows_round_trip_through_parser():
         (Decimal('-5.00'), 'expense'),
         (Decimal('-5.00'), 'expense'),
     ]
-    assert [row['id_transaction'] for row in rows[:2]] == ['bki_e1', 'bki_e2']
+    assert [row['id_transaction'] for row in rows[:2]] == [
+        ft.open_banking_id('bki', IBAN_A, 'e1'), ft.open_banking_id('bki', IBAN_A, 'e2'),
+    ]
     # Credits name the debtor, debits the creditor.
     assert [row['payee'] for row in rows[:2]] == ['Employer SL', 'Supermercado']
     assert [row['description'] for row in rows[:2]] == ['NOMINA | MARZO', 'COMPRA TARJETA']
@@ -241,7 +243,8 @@ def test_parse_open_banking_csv_skips_bad_rows():
 
     assert result['skipped'] == {'NO_DATE': 1, 'BAD_AMOUNT': 1}
     [row] = result['rows']
-    assert (row['id_transaction'], row['date'], row['mapping_key']) == ('ing_x3', '2026-03-02', IBAN_A)
+    assert (row['id_transaction'], row['date'], row['mapping_key']) == (
+        ft.open_banking_id('ing', IBAN_A, 'x3'), '2026-03-02', IBAN_A)
 
 
 def test_revolut_transactions_round_trip_through_parser():
@@ -309,10 +312,10 @@ def test_open_banking_import_maps_rows_by_iban_and_is_idempotent(app, db, user_i
 
     assert (first['imported'], first['updated'], first['errors']) == (3, 0, [])
     assert (second['imported'], second['updated']) == (0, 3)
-    assert transaction_rows(db) == [
-        ('bki_a1', main, 'income', 1000.0),
-        ('bki_a2', main, 'expense', 25.0),
-        ('bki_b1', savings, 'income', 50.0),
+    assert sorted(transaction_rows(db), key=lambda row: row[3], reverse=True) == [
+        (ft.open_banking_id('bki', IBAN_A, 'a1'), main, 'income', 1000.0),
+        (ft.open_banking_id('bki', IBAN_B, 'b1'), savings, 'income', 50.0),
+        (ft.open_banking_id('bki', IBAN_A, 'a2'), main, 'expense', 25.0),
     ]
     saved = setting(db, user_id, 'bank_import.bankinter')
     assert saved['currency_accounts'] == {IBAN_A: main, IBAN_B: savings}
@@ -546,8 +549,8 @@ def test_sync_all_runs_every_connected_source(client, db, user_id, revolut, enab
     assert trade_republic_runs == []  # never imported manually, so not synced
     assert setting(db, user_id, 'sync.ing') is None  # not connected
     assert transaction_rows(db) == [
-        ('bki_a1', bank_account, 'income', 1000.0),
-        ('bki_a2', bank_account, 'expense', 25.0),
+        (ft.open_banking_id('bki', IBAN_A, 'a1'), bank_account, 'income', 1000.0),
+        (ft.open_banking_id('bki', IBAN_A, 'a2'), bank_account, 'expense', 25.0),
         ('rev_l1', revolut_account, 'expense', 3.5),
     ]
     assert setting(db, user_id, 'sync.bankinter')['balances'] == [

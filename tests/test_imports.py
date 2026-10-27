@@ -9,6 +9,7 @@ from decimal import Decimal
 import pytest
 
 import app as ft
+import sync_connectors
 from tests.helpers import add_operation, make_account, make_holding, make_investment_account, write_xlsx
 
 
@@ -76,6 +77,56 @@ def test_csv_import_expense_rule_beats_a_transfer_like_category(client, db, user
     add_rule(db, user_id, 'landlord', 'Housing', match_field='payee')
     upload_csv(client, account_id, 'DATE;AMOUNT;CATEGORY;DESCRIPTION;PAYEE\n01/02/2026;-800;transfers;Rent;Landlord SL\n')
     assert db.execute('SELECT transaction_type FROM transactions').fetchone()[0] == 'expense'
+
+
+OPEN_BANKING_IBAN_A = 'ES1100000000000000000001'
+OPEN_BANKING_IBAN_B = 'ES2200000000000000000002'
+
+
+def open_banking_rows(entries, accounts):
+    """Parsed Enable Banking rows for (iban, ref, amount) entries, mapped to app accounts by IBAN."""
+    text = sync_connectors.rows_to_csv_text(sync_connectors.OPEN_BANKING_CSV_FIELDS, [
+        {'account_key': iban, 'id': ref, 'booking_date': '2026-03-02', 'amount': amount, 'currency': 'EUR',
+         'description': f'Entry {ref}', 'payee': '', 'status': 'BOOK'}
+        for iban, ref, amount in entries
+    ])
+    return [{**row, 'account_id': accounts[row['mapping_key']]}
+            for row in ft.parse_open_banking_csv(text, 'bki')['rows']]
+
+
+def test_open_banking_entries_with_the_same_reference_in_two_accounts_are_both_kept(app, db, user_id):
+    main = make_account(db, user_id, 'Main')
+    savings = make_account(db, user_id, 'Savings', account_type='savings')
+    accounts = {OPEN_BANKING_IBAN_A: main, OPEN_BANKING_IBAN_B: savings}
+    rows = open_banking_rows([(OPEN_BANKING_IBAN_A, '123', '-10.00'), (OPEN_BANKING_IBAN_B, '123', '99.00')], accounts)
+    ft.upsert_bank_transactions(db, user_id, rows)
+    ft.upsert_bank_transactions(db, user_id, rows)  # a later sync moves nothing
+    assert sorted(tuple(r) for r in db.execute('SELECT account_id, amount FROM transactions')) == [
+        (main, 10.0), (savings, 99.0),
+    ]
+    assert not any(OPEN_BANKING_IBAN_A in r[0] for r in db.execute('SELECT id_transaction FROM transactions'))
+
+
+def test_open_banking_legacy_ids_migrate_only_within_their_account(app, db, user_id):
+    main = make_account(db, user_id, 'Main')
+    savings = make_account(db, user_id, 'Savings', account_type='savings')
+    db.execute(
+        '''INSERT INTO transactions (user_id, account_id, transaction_type, amount, description, date, id_transaction)
+           VALUES (?, ?, 'expense', 10, 'Entry 123', '2026-03-02', 'bki_123')''',
+        (user_id, main),
+    )
+    db.commit()
+    accounts = {OPEN_BANKING_IBAN_A: main, OPEN_BANKING_IBAN_B: savings}
+
+    # The other account's entry with the same reference is a new row, not a move.
+    ft.upsert_bank_transactions(db, user_id, open_banking_rows([(OPEN_BANKING_IBAN_B, '123', '99.00')], accounts))
+    # The same account's entry renames the old row in place.
+    result = ft.upsert_bank_transactions(db, user_id, open_banking_rows([(OPEN_BANKING_IBAN_A, '123', '-10.00')], accounts))
+    assert result[:3] == (0, 0, 1)
+    assert sorted(tuple(r) for r in db.execute('SELECT account_id, id_transaction FROM transactions')) == [
+        (main, ft.open_banking_id('bki', OPEN_BANKING_IBAN_A, '123')),
+        (savings, ft.open_banking_id('bki', OPEN_BANKING_IBAN_B, '123')),
+    ]
 
 
 def upload_csv(client, account_id, text, encoding='utf-8', **form):

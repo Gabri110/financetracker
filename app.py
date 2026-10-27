@@ -1949,7 +1949,8 @@ def upsert_transaction_by_external_id(db, user_id, values, match_ids, account_sc
     payee, date and id_transaction; amount is the signed bank amount (- = money out).
     It is stored signed for transfers and as a magnitude for income/expense.
     `match_ids` are tried in order (e.g. the id and a legacy id); `account_scope`
-    limits the lookup to one account (None = user-wide).
+    limits the lookup to one account (None = user-wide). An entry may also be an
+    (id, account_id) pair, looked up in that account only.
     On update the bank data (account, amount, date, text) is refreshed, but a
     category or transaction type already on the row is kept, so re-importing never
     undoes manual categorization or a row you marked as a transfer.
@@ -1957,12 +1958,13 @@ def upsert_transaction_by_external_id(db, user_id, values, match_ids, account_sc
     signed_amount = float(values['amount'])
     existing = []
     matched_index = 0
-    for matched_index, external_id in enumerate(i for i in match_ids if i):
+    for matched_index, match in enumerate(i for i in match_ids if i):
+        external_id, scope_account = match if isinstance(match, tuple) else (match, account_scope)
         params = [user_id, external_id]
         scope = ''
-        if account_scope is not None:
+        if scope_account is not None:
             scope = ' AND account_id = ?'
-            params.append(account_scope)
+            params.append(scope_account)
         existing = db.execute(
             f'SELECT id FROM transactions WHERE user_id = ? AND id_transaction = ?{scope} ORDER BY id DESC',
             params,
@@ -4309,6 +4311,14 @@ def parse_myinvestor_csv(csv_text):
     return {'rows': rows, 'investment_rows': [], 'skipped': dict(skipped)}
 
 
+def open_banking_id(id_prefix, account_key, bank_id):
+    """External id of an Enable Banking entry. entry_reference is only unique per
+    bank account, so the id carries a short hash of the account (not the IBAN
+    itself, which would then appear in every export)."""
+    account_hash = hashlib.sha256((account_key or '').strip().upper().encode()).hexdigest()[:10]
+    return f'{id_prefix}_{account_hash}_{bank_id}'
+
+
 def parse_open_banking_csv(csv_text, id_prefix):
     """Parse a CSV written by the Sync page from Enable Banking data
     (sync_connectors.OPEN_BANKING_CSV_FIELDS). One file may hold several bank
@@ -4333,8 +4343,12 @@ def parse_open_banking_csv(csv_text, id_prefix):
         description = (row.get('description') or '').strip()
         payee = (row.get('payee') or '').strip()
         bank_id = (row.get('id') or '').strip()
+        legacy_id = None
         if bank_id:
-            id_transaction = f'{id_prefix}_{bank_id}'
+            id_transaction = open_banking_id(id_prefix, account_key, bank_id)
+            # Rows imported before ids carried the account; matched only within
+            # the same account, so another account's equal reference never moves it.
+            legacy_id = f'{id_prefix}_{bank_id}'
         else:
             # Some Redsys banks send no entry reference: hash the content.
             key = (account_key, date, str(amount), description, payee)
@@ -4343,7 +4357,8 @@ def parse_open_banking_csv(csv_text, id_prefix):
 
         rows.append({
             'id_transaction': id_transaction,
-            'legacy_id': None,
+            'legacy_id': legacy_id,
+            'legacy_same_account': True,
             'date': date,
             'amount': amount,
             'transaction_type': 'income' if amount >= 0 else 'expense',
@@ -5186,6 +5201,14 @@ def build_bank_import_plan(db, user_id, source, settings):
     }
 
 
+def legacy_match(row):
+    """The fallback id of a bank row for upsert_transaction_by_external_id: user-wide,
+    or (id, account) when the old id was only unique within one bank account."""
+    if not row.get('legacy_id'):
+        return None
+    return (row['legacy_id'], row['account_id']) if row.get('legacy_same_account') else row['legacy_id']
+
+
 def upsert_bank_transactions(db, user_id, prepared_rows):
     """Insert/update normalized bank rows. Matches by id_transaction (user-wide,
     so remapping a currency to another account moves rows instead of duplicating
@@ -5234,7 +5257,7 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
                 },
                 # User-wide match: remapping a currency to another account moves
                 # rows instead of duplicating them; legacy ids migrate in place.
-                [row['id_transaction'], row.get('legacy_id')],
+                [row['id_transaction'], legacy_match(row)],
             )
             counts[outcome] += 1
         except Exception as exc:
