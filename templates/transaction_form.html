@@ -109,7 +109,7 @@
                     <div class="mb-3">
                         <label for="payee" class="form-label">Payee / Merchant</label>
                         <input type="text" class="form-control" id="payee" name="payee"
-                               value="{{ transaction.payee if transaction else '' }}"
+                               value="{{ (transaction.payee or '') if transaction else '' }}"
                                placeholder="e.g., Grocery Store, Employer Name">
                     </div>
 
@@ -124,7 +124,7 @@
                     <div class="mb-4">
                         <label for="description" class="form-label">Notes / Description</label>
                         <textarea class="form-control" id="description" name="description" rows="2"
-                                  placeholder="Optional notes about this transaction">{{ transaction.description if transaction else '' }}</textarea>
+                                  placeholder="Optional notes about this transaction">{{ (transaction.description or '') if transaction else '' }}</textarea>
                     </div>
 
                     <div class="d-flex justify-content-between">

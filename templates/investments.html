@@ -380,7 +380,7 @@ new Chart(performanceCtx, {
     data: {
         labels: {{ performance_points | map(attribute='date') | list | tojson }},
         datasets: [{
-            label: 'Portfolio Value ({{ base_currency }})',
+            label: 'Portfolio Value (' + {{ base_currency | tojson }} + ')',
             data: {{ performance_points | map(attribute='value') | list | tojson }},
             borderColor: '#2c3e50',
             backgroundColor: 'rgba(52, 152, 219, 0.15)',
@@ -395,7 +395,7 @@ new Chart(performanceCtx, {
             y: {
                 ticks: {
                     callback: function(value) {
-                        return '{{ base_currency }} ' + value.toLocaleString();
+                        return {{ base_currency | tojson }} + ' ' + value.toLocaleString();
                     }
                 }
             }

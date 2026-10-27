@@ -42,12 +42,12 @@
                         <div class="col-md-3 mb-3" id="ticker-wrapper">
                             <label for="ticker" class="form-label">Ticker</label>
                             <input type="text" class="form-control" id="ticker" name="ticker"
-                                   value="{{ holding.ticker if holding else '' }}" placeholder="e.g., VWCE">
+                                   value="{{ (holding.ticker or '') if holding else '' }}" placeholder="e.g., VWCE">
                         </div>
                         <div class="col-md-3 mb-3" id="isin-wrapper">
                             <label for="isin" class="form-label">ISIN</label>
                             <input type="text" class="form-control" id="isin" name="isin"
-                                   value="{{ holding.isin if holding else '' }}" placeholder="e.g., IE00BK5BQT80">
+                                   value="{{ (holding.isin or '') if holding else '' }}" placeholder="e.g., IE00BK5BQT80">
                         </div>
                     </div>
 

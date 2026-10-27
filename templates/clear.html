@@ -74,7 +74,7 @@
         <div id="transactions-container">
             {% for trans in transactions %}
             <div class="card transaction-card mb-3" data-id="{{ trans.id }}" data-index="{{ loop.index0 }}"
-                 data-description="{{ trans.description }}" data-payee="{{ trans.payee }}">
+                 data-description="{{ trans.description or '' }}" data-payee="{{ trans.payee or '' }}">
                 <div class="card-body py-2">
                     <div class="row align-items-center">
                         <div class="col-md-2">

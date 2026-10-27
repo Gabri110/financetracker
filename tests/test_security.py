@@ -164,6 +164,22 @@ def test_password_change_requires_the_current_password(client):
     assert fresh.post('/login', data={'username': 'tester', 'password': 'secret123'}).status_code == 302
 
 
+def test_login_returns_to_the_page_that_asked_for_it(app, client):
+    client.post('/logout')
+    redirect_to_login = client.get('/transactions')
+    login_page = client.get(redirect_to_login.headers['Location']).get_data(as_text=True)
+    action = re.search(r'<form method="POST" action="([^"]+)"', login_page).group(1)
+    assert 'next=' in action
+    response = client.post(action.replace('&amp;', '&'), data={'username': 'tester', 'password': 'secret123'})
+    assert response.headers['Location'] == '/transactions'
+
+
+def test_login_ignores_a_next_that_points_elsewhere(app):
+    visitor = app.test_client()
+    response = visitor.post('/login?next=//attacker.example/x', data={'username': 'tester', 'password': 'secret123'})
+    assert 'attacker' not in response.headers.get('Location', '')
+
+
 def test_login_is_throttled_after_repeated_failures(app, client):
     attacker = app.test_client()
     for _ in range(ft.LOGIN_MAX_FAILURES):

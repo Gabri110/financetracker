@@ -165,7 +165,7 @@ new Chart(ctx, {
     data: {
         labels: [{% for cat in category_spending %}{{ ((cat.icon or '') ~ ' ' ~ cat.name)|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
         datasets: [{
-            data: [{% for cat in category_spending %}{{ cat.total }}{% if not loop.last %}, {% endif %}{% endfor %}],
+            data: {{ category_spending | map(attribute='total') | list | tojson }},
             backgroundColor: [{% for cat in category_spending %}{{ cat.color|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
             borderWidth: 0
         }]

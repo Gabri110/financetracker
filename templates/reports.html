@@ -174,13 +174,13 @@ new Chart(monthlyCtx, {
         labels: [{% for row in monthly_data %}{{ row.month|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
         datasets: [{
             label: 'Income',
-            data: [{% for row in monthly_data %}{{ row.income }}{% if not loop.last %}, {% endif %}{% endfor %}],
+            data: {{ monthly_data | map(attribute='income') | list | tojson }},
             backgroundColor: 'rgba(39, 174, 96, 0.7)',
             borderColor: 'rgba(39, 174, 96, 1)',
             borderWidth: 1
         }, {
             label: 'Expenses',
-            data: [{% for row in monthly_data %}{{ row.expenses }}{% if not loop.last %}, {% endif %}{% endfor %}],
+            data: {{ monthly_data | map(attribute='expenses') | list | tojson }},
             backgroundColor: 'rgba(231, 76, 60, 0.7)',
             borderColor: 'rgba(231, 76, 60, 1)',
             borderWidth: 1
@@ -193,7 +193,7 @@ new Chart(monthlyCtx, {
                 beginAtZero: true,
                 ticks: {
                     callback: function(value) {
-                        return '{{ base_currency }} ' + value.toLocaleString();
+                        return {{ base_currency | tojson }} + ' ' + value.toLocaleString();
                     }
                 }
             }
@@ -202,7 +202,7 @@ new Chart(monthlyCtx, {
             tooltip: {
                 callbacks: {
                     label: function(context) {
-                        return context.dataset.label + ': {{ base_currency }} ' + context.raw.toLocaleString();
+                        return context.dataset.label + ': ' + {{ base_currency | tojson }} + ' ' + context.raw.toLocaleString();
                     }
                 }
             }
@@ -221,7 +221,7 @@ new Chart(categoryCtx, {
     data: {
         labels: [{% for cat in category_data %}{{ cat.name|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
         datasets: [{
-            data: [{% for cat in category_data %}{{ cat.total }}{% if not loop.last %}, {% endif %}{% endfor %}],
+            data: {{ category_data | map(attribute='total') | list | tojson }},
             backgroundColor: [{% for cat in category_data %}{{ cat.color|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
             borderWidth: 0
         }]
@@ -235,7 +235,7 @@ new Chart(categoryCtx, {
             tooltip: {
                 callbacks: {
                     label: function(context) {
-                        return context.label + ': {{ base_currency }} ' + context.raw.toLocaleString();
+                        return context.label + ': ' + {{ base_currency | tojson }} + ' ' + context.raw.toLocaleString();
                     }
                 }
             }
