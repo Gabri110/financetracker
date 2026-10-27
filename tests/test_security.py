@@ -219,6 +219,20 @@ def test_password_change_is_throttled(client):
     assert fresh.post('/login', data={'username': 'tester', 'password': 'secret123'}).status_code == 302
 
 
+def test_new_password_typos_do_not_lock_the_owner_out(client):
+    for _ in range(ft.LOGIN_MAX_FAILURES + 2):
+        client.post('/options/password', data={
+            'current_password': 'secret123', 'new_password': 'a-better-passphrase',
+            'confirm_password': 'a-better-passphrase-typo',
+        })
+    client.post('/options/password', data={
+        'current_password': 'secret123', 'new_password': 'a-better-passphrase',
+        'confirm_password': 'a-better-passphrase',
+    })
+    fresh = ft.app.test_client()
+    assert fresh.post('/login', data={'username': 'tester', 'password': 'a-better-passphrase'}).status_code == 302
+
+
 # --- Secret key ----------------------------------------------------------------
 
 @pytest.mark.parametrize('key', [

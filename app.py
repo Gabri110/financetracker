@@ -2630,14 +2630,16 @@ def change_password():
     current_password = request.form.get('current_password', '')
     new_password = request.form.get('new_password', '')
     throttle_key = ('password', user['id'])
-    if not reserve_login_attempt(throttle_key):
-        flash('Too many wrong passwords. Wait 15 minutes and try again.', 'danger')
-    elif not check_password_hash(user['password_hash'], current_password):
-        flash('Current password is incorrect.', 'danger')
-    elif len(new_password) < PASSWORD_MIN_LENGTH:
+    # The new-password checks come first and use no attempt: they reveal nothing
+    # about the current password, so typos there must not lock you out.
+    if len(new_password) < PASSWORD_MIN_LENGTH:
         flash(f'The new password must be at least {PASSWORD_MIN_LENGTH} characters.', 'danger')
     elif new_password != request.form.get('confirm_password', ''):
         flash('The new passwords do not match.', 'danger')
+    elif not reserve_login_attempt(throttle_key):
+        flash('Too many wrong passwords. Wait 15 minutes and try again.', 'danger')
+    elif not check_password_hash(user['password_hash'], current_password):
+        flash('Current password is incorrect.', 'danger')
     else:
         clear_login_attempts(throttle_key)
         db.execute('UPDATE users SET password_hash = ? WHERE id = ?', (hash_password(new_password), user['id']))
