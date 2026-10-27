@@ -37,7 +37,7 @@ folders) on the `/data` volume.
 
 ## Architecture & conventions (Flask app)
 
-- **Everything lives in `app.py`** (~6200 lines): config, the SQL schema in `init_db()`,
+- **Everything lives in `app.py`** (~7600 lines): config, the SQL schema in `init_db()`,
   migrations, all helpers, the bank parsers and all `@app.route` handlers. There is no
   blueprint/package split — when adding a feature, follow the existing flat style (route +
   helper functions in the same file).
@@ -114,7 +114,13 @@ folders) on the `/data` volume.
 - The session key is generated into `instance/secret_key` (gitignored) unless `SECRET_KEY` is set.
 - Backups: `/export/database` (complete SQLite snapshot, single-user only) or the
   spreadsheet export `/export/full.zip` / `.xlsx` (accounts, categories, rules,
-  transactions), restored via `/import/full`.
+  transactions), restored via `/import/full`. Only the spreadsheet export is safe to share:
+  the database also holds the password hash, `session_token` and `user_settings` (IBANs,
+  Enable Banking consent, sync status).
+- Credentials that open the bank accounts never belong in the repo or in a chat: the pasted
+  Revolut cURL (used once, never stored), `~/.pytr/` (pytr's phone, PIN and cookies), the
+  Enable Banking `.pem`, `instance/secret_key`. The local `.claude/settings.json` denies Claude
+  Read access to them; `.git/hooks/pre-commit` refuses data and key files.
 
 ## Security model
 
@@ -122,16 +128,19 @@ Single user on localhost, holding real financial data; the GitHub fork is **publ
 In place (keep it that way; `tests/test_security.py` covers it):
 - `TRUSTED_HOSTS` (`localhost`, `127.0.0.1` plus the `TRUSTED_HOSTS` env names) answers any
   other `Host` with 400, so a DNS-rebinding website can't reach the app.
-- `reject_cross_site_writes`: Origin/Referer must match, and `Sec-Fetch-Site: cross-site|same-site`
-  is refused for writes and for every `/export/*` download.
+- `reject_cross_site_writes`: Origin/Referer must match when present (a request with neither,
+  like curl or the tests, is allowed), and `Sec-Fetch-Site: cross-site|same-site` is refused for
+  writes and for every `/export/*` download.
 - `add_security_headers`: CSP (`connect-src 'self'`, `form-action 'self'`, `frame-ancestors 'none'`),
   `X-Frame-Options`, `nosniff`, `Referrer-Policy: same-origin`, `Cache-Control: no-store`. A form
   POST must not 302 to another site (form-action blocks it): render a forwarding page instead
   (`sync_redirect.html`).
 - Sessions carry `users.session_token` (`User.get_id` = `id:token`); logout and password change
-  rotate it, which kills every copied cookie. Logins and password changes are throttled per
-  (address, username) in process memory (`reserve_login_attempt`, `LOGIN_MAX_FAILURES`).
-- `load_secret_key` refuses the placeholder keys published in old history.
+  rotate it, which kills every copied cookie. Logins are throttled per (address, username) and
+  password changes per user, in each process's memory (`reserve_login_attempt`,
+  `LOGIN_MAX_FAILURES`; with gunicorn's 2 workers the effective limit doubles).
+- `load_secret_key` refuses the placeholder keys published in old history, from `SECRET_KEY`
+  and from the key file alike.
 - CSV/XLSX exports neutralise formula-like text (`spreadsheet_safe`); `/import` and backup
   restores undo it exactly (`spreadsheet_unescape`).
 - Price and ECB rate fetches go through `fetch_url_bytes` (HTTPS only, size-capped). The Sync

@@ -79,6 +79,28 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
      180 days; the page warns two weeks before it expires.
 - **Edenred, Mintos** — no API: upload the export on the Sync page.
 
+## Keeping your bank access safe
+
+Your transactions and balances are private, but they don't let anyone into your accounts. These
+do, so treat them like passwords:
+
+- **The Revolut cURL** carries your web session cookie. The app uses it for one fetch and never
+  stores it. Log out at app.revolut.com after syncing so that session ends, and never paste the
+  cURL anywhere else (a chat, an issue, a note).
+- **`~/.pytr/`** is where pytr keeps your Trade Republic phone number, PIN and session cookies
+  (owner-only files). A new web login still needs the push you approve in the app. Delete the
+  folder to remove them.
+- **The Enable Banking `.pem`** signs every request for your bank data. Keep it outside the
+  repository and readable only by you (`chmod 600 eb.pem`).
+- **Don't sync with `FLASK_DEBUG=1`**: the debugger shows a failing request's variables.
+
+To share your data (with an advisor, another app, or an AI assistant), use **Export → Full
+backup (.xlsx/.zip)**: accounts, categories, rules and transactions, no credentials.
+`/export/database` and `finance.db` hold everything, including your password hash, session token
+and settings (IBANs, the Enable Banking consent), so don't hand those out. Copies of this folder
+travel too: iCloud Drive ("Desktop & Documents") and Time Machine back up `finance.db`, the
+statements in `data/raw/` and any key you keep here, so use an encrypted backup disk.
+
 ## Exposing it to a network
 
 The app protects a single local user, not several users from each other: bank-statement folders and exchange rates are shared, and form IDs are not ownership-checked. If you still want to reach it from other devices:
