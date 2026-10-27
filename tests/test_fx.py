@@ -46,3 +46,12 @@ def test_missing_rate_is_flagged_not_silent(client, db, user_id):
     page = client.get('/dashboard').get_data(as_text=True)
     assert 'No exchange rate for' in page
     assert 'SEK' in page
+
+
+@pytest.mark.parametrize('rate', ['nan', 'inf', '1e999', '-1', '0'])
+def test_manual_rate_rejects_non_finite_and_non_positive(client, db, rate):
+    response = client.post('/options/rates/update', data={'from_currency': 'USD', 'to_currency': 'EUR', 'rate': rate})
+    assert response.status_code == 302
+    assert db.execute(
+        "SELECT COUNT(*) FROM exchange_rates WHERE from_currency = 'USD' AND to_currency = 'EUR' AND provider = 'manual'"
+    ).fetchone()[0] == 0

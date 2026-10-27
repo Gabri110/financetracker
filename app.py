@@ -1225,7 +1225,11 @@ def parse_amount_string(raw_amount):
             # '1.234' / '1,234' / '1.234.567' are thousands; '12,5' / '0,5' / '0.125' are decimals.
             amount_str = amount_str.replace(separator, '') if is_grouping else amount_str.replace(separator, '.')
 
-    return float(amount_str)
+    value = float(amount_str)
+    # 'inf', 'nan' or '1e999' in an import would make every balance and total infinite.
+    if value != value or value in (float('inf'), float('-inf')):
+        raise ValueError('Amount must be a finite number')
+    return value
 
 
 def parse_import_date(raw_date):
@@ -1802,18 +1806,19 @@ def update_exchange_rate():
     db = get_db()
     from_currency = normalize_currency(request.form.get('from_currency', ''))
     to_currency = normalize_currency(request.form.get('to_currency', ''))
-    rate_raw = request.form.get('rate', '').strip()
 
     if from_currency not in SUPPORTED_CURRENCIES or to_currency not in SUPPORTED_CURRENCIES:
         flash('Unsupported currency code.', 'danger')
         return redirect(url_for('options'))
 
     try:
-        rate = float(rate_raw)
+        # form_amount refuses 'nan' (which passed `<= 0` and broke the NOT NULL column)
+        # and 'inf' (which made every converted total infinite).
+        rate = form_amount('rate', 'Rate')
         if rate <= 0:
-            raise ValueError
-    except ValueError:
-        flash('Rate must be a valid positive number.', 'danger')
+            raise FormInputError('Rate must be a valid positive number.')
+    except FormInputError as exc:
+        flash(str(exc), 'danger')
         return redirect(url_for('options'))
 
     db.execute(
@@ -2053,6 +2058,9 @@ class FormInputError(ValueError):
     """Invalid user input in a posted form; shown as a flash message."""
 
 
+FORM_NUMBER_RE = re.compile(r'[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?')
+
+
 def form_amount(field, label, default=None):
     """Parse a numeric form field, rejecting text, NaN and infinity."""
     raw = (request.form.get(field) or '').strip()
@@ -2061,7 +2069,9 @@ def form_amount(field, label, default=None):
             return default
         raise FormInputError(f'{label} is required.')
     try:
-        value = parse_amount_string(raw)
+        # <input type=number> always submits a plain '.' decimal: "2.500" is 2.5,
+        # which the bank-statement parser would read as 2500 (thousands).
+        value = float(raw) if FORM_NUMBER_RE.fullmatch(raw) else parse_amount_string(raw)
     except ValueError:
         raise FormInputError(f'{label} must be a number.')
     if value != value or value in (float('inf'), float('-inf')):
@@ -2085,7 +2095,10 @@ def parse_decimal_field(raw_value, field_name, quantize_to=None):
         raise ValueError(f'{field_name} must be a finite number.')
 
     if quantize_to is not None:
-        value = value.quantize(quantize_to)
+        try:
+            value = value.quantize(quantize_to)
+        except InvalidOperation:  # too many digits for the precision (1e20 and up)
+            raise ValueError(f'{field_name} is too large.')
     return value
 
 
@@ -3543,9 +3556,9 @@ def add_investment_snapshot():
     currency = normalize_currency(request.form.get('currency', DEFAULT_BASE_CURRENCY))
 
     try:
-        total_value = float(request.form.get('total_value', 0) or 0)
-    except ValueError:
-        flash('Snapshot total value must be numeric.', 'danger')
+        total_value = form_amount('total_value', 'Snapshot total value', default=0.0)
+    except FormInputError as exc:
+        flash(str(exc), 'danger')
         return redirect(url_for('investments'))
 
     if not snapshot_date:

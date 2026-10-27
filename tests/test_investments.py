@@ -164,3 +164,12 @@ def test_mintos_latest_statement_is_chosen_by_date_not_name(app, db, user_id, tm
 
     assert plan['statement_end_date'] == '2026-08-01'
     assert plan['current_total_value'] == Decimal('103.00')
+
+
+@pytest.mark.parametrize('value', ['nan', 'inf', '1e999'])
+def test_snapshot_rejects_non_finite_values(client, db, user_id, value):
+    response = client.post('/investments/snapshots/add', data={
+        'snapshot_date': '2026-01-31', 'currency': 'EUR', 'total_value': value,
+    })
+    assert response.status_code == 302
+    assert db.execute('SELECT COUNT(*) FROM investment_snapshots').fetchone()[0] == 0

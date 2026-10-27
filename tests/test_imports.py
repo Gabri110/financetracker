@@ -341,7 +341,7 @@ def test_deleting_category_removes_its_rules_and_budgets(client, db, user_id):
     assert db.execute('SELECT COUNT(*) FROM budgets').fetchone()[0] == 0
 
 
-@pytest.mark.parametrize('amount', ['abc', 'nan', 'inf', ''])
+@pytest.mark.parametrize('amount', ['abc', 'nan', 'inf', '', '1e999', '-Infinity'])
 def test_bad_amount_is_a_message_not_a_crash(client, db, user_id, amount):
     account_id = make_account(db, user_id)
     response = client.post('/transactions/add', data={
@@ -350,6 +350,24 @@ def test_bad_amount_is_a_message_not_a_crash(client, db, user_id, amount):
     assert response.status_code == 200
     assert 'Amount' in response.get_data(as_text=True)
     assert db.execute('SELECT COUNT(*) FROM transactions').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('raw', ['inf', '-inf', 'nan', '1e999', '1.0e999'])
+def test_imported_amounts_must_be_finite(raw):
+    with pytest.raises(ValueError):
+        ft.parse_amount_string(raw)
+
+
+@pytest.mark.parametrize('raw, expected', [('2.500', 2.5), ('100.000', 100.0), ('-12.30', -12.3), ('1e3', 1000.0),
+                                           ('1.234,56', 1234.56), ('12,5', 12.5)])
+def test_form_numbers_read_number_inputs_literally(app, raw, expected):
+    with app.test_request_context(method='POST', data={'amount': raw}):
+        assert ft.form_amount('amount', 'Amount') == expected
+
+
+def test_huge_investment_quantities_are_a_message(app):
+    with pytest.raises(ValueError, match='too large'):
+        ft.parse_decimal_field('1e30', 'Quantity', ft.DECIMAL_MONEY_PLACES)
 
 
 def test_database_backup_is_a_complete_sqlite_file(client, db, user_id, tmp_path):
