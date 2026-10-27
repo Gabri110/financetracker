@@ -403,6 +403,132 @@ def test_revolut_request_errors_do_not_echo_the_session(monkeypatch):
     assert 'SECRET' not in str(excinfo.value)
 
 
+class FakeHTTPResponse:
+    def __init__(self, status_code=200, body=b'{}'):
+        self.status_code = status_code
+        self.body = body
+        self.closed = False
+
+    def iter_content(self, chunk_size):
+        for start in range(0, len(self.body), chunk_size):
+            yield self.body[start:start + chunk_size]
+
+    def close(self):
+        self.closed = True
+
+
+def stub_enable_banking(monkeypatch, *responses):
+    """A client whose requests answer with `responses` in order; returns the call log."""
+    calls = []
+    queue = list(responses)
+
+    def fake_request(method, url, **kwargs):
+        calls.append(kwargs)
+        return queue.pop(0)
+
+    monkeypatch.setattr(sync_connectors.requests, 'request', fake_request)
+    client = object.__new__(sync_connectors.EnableBankingClient)
+    monkeypatch.setattr(client, '_token', lambda: 'token', raising=False)
+    return client, calls
+
+
+def test_revolut_redirect_is_not_followed(monkeypatch):
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(kwargs)
+        return FakeHTTPResponse(302, b'')
+
+    monkeypatch.setattr(sync_connectors.requests, 'get', fake_get)
+    session = {'headers': {}, 'cookie': 'c', 'device_id': 'd', 'wallet_id': 'w', 'pocket_id': ''}
+    with pytest.raises(SyncError, match='redirect'):
+        sync_connectors.fetch_revolut_transactions(session, ft.datetime.now().date())
+    assert calls[0]['allow_redirects'] is False
+
+
+def test_enable_banking_redirect_is_refused(monkeypatch):
+    response = FakeHTTPResponse(307, b'')
+    client, calls = stub_enable_banking(monkeypatch, response)
+    with pytest.raises(SyncError, match='redirect'):
+        client.create_session('code')
+    assert calls[0]['allow_redirects'] is False
+    assert response.closed
+
+
+def test_enable_banking_oversized_response_is_refused(monkeypatch):
+    monkeypatch.setattr(sync_connectors, 'SYNC_MAX_RESPONSE_BYTES', 1000)
+    client, _ = stub_enable_banking(monkeypatch, FakeHTTPResponse(200, b'{"balances": [' + b' ' * 5000 + b']}'))
+    with pytest.raises(SyncError, match='large'):
+        client.fetch_balance('uid')
+
+
+@pytest.mark.parametrize('body', [b'<html>maintenance</html>', b'[1, 2]', b'\xff\xfe'])
+def test_enable_banking_unexpected_success_body_is_a_sync_error(monkeypatch, body):
+    client, _ = stub_enable_banking(monkeypatch, FakeHTTPResponse(200, body))
+    with pytest.raises(SyncError):
+        client.fetch_balance('uid')
+
+
+def test_enable_banking_error_with_non_object_json_is_a_sync_error(monkeypatch):
+    client, _ = stub_enable_banking(monkeypatch, FakeHTTPResponse(500, b'["oops"]'))
+    with pytest.raises(SyncError, match='500'):
+        client.fetch_balance('uid')
+
+
+def test_enable_banking_pagination_stops_on_a_repeated_key(monkeypatch):
+    page = b'{"transactions": [], "continuation_key": "same"}'
+    client, calls = stub_enable_banking(monkeypatch, *[FakeHTTPResponse(200, page) for _ in range(3)])
+    with pytest.raises(SyncError, match='pages'):
+        client.fetch_transactions('uid', ft.datetime.now().date())
+    assert len(calls) == 2
+
+
+def flashed_messages(client):
+    with client.session_transaction() as sess:
+        return [message for _, message in sess.get('_flashes', [])]
+
+
+def test_unexpected_sync_error_is_a_message_not_a_500(monkeypatch, client):
+    def explode(db, user_id, curl_text):
+        raise RuntimeError(f'failed while holding {curl_text}')
+
+    monkeypatch.setattr(ft, 'sync_revolut', explode)
+    response = client.post('/sync/revolut', data={'curl': "curl 'x' -b 'session=SECRET'"})
+    assert response.status_code == 302
+    messages = flashed_messages(client)
+    assert messages == ['Revolut: unexpected error (RuntimeError).']
+    assert not any('SECRET' in message for message in messages)
+
+
+def test_sync_all_rolls_back_a_failed_step(monkeypatch, client, db, user_id):
+    ft.set_user_setting(db, user_id, 'bank_import.trade_republic', {'account_id': 1})
+    db.commit()
+
+    def half_done_revolut(db_, user_id_, curl_text):
+        ft.set_user_setting(db_, user_id_, 'half.written', True)
+        raise KeyError('id')
+
+    def trade_republic_commits(db_, user_id_):
+        db_.commit()
+        return [('Trade Republic: ok.', 'success')]
+
+    monkeypatch.setattr(ft, 'sync_revolut', half_done_revolut)
+    monkeypatch.setattr(ft, 'sync_trade_republic', trade_republic_commits)
+    client.post('/sync/all', data={'curl': 'curl x'})
+    assert flashed_messages(client) == ['Revolut: unexpected error (KeyError).', 'Trade Republic: ok.']
+    assert db.execute("SELECT COUNT(*) FROM user_settings WHERE setting_key = 'half.written'").fetchone()[0] == 0
+
+
+def test_bank_connect_unexpected_error_is_a_message(monkeypatch, client):
+    def broken_client():
+        raise ValueError('Could not deserialize key data: SECRET-KEY-BYTES')
+
+    monkeypatch.setattr(ft, 'enable_banking_client', broken_client)
+    response = client.post('/sync/bank/bankinter/connect')
+    assert response.status_code == 302
+    assert flashed_messages(client) == ['Bankinter: unexpected error (ValueError).']
+
+
 @pytest.mark.parametrize('names, expected', [
     (['Banking Circle', 'ING'], 'ING'),
     (['Banking Circle', 'ING España'], 'ING España'),

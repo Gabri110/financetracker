@@ -9,6 +9,7 @@ import sqlite3
 import hashlib
 import threading
 import time
+import traceback
 import zipfile
 import importlib
 import pathlib
@@ -5787,6 +5788,7 @@ def import_synced_source(db, user_id, source, filename, extra=None):
     try:
         result = run_bank_import(db, user_id, source, settings)
     except ValueError as exc:
+        db.rollback()  # or /sync/all's next step would commit a half-done import
         return [(f'{label}: {exc}', 'danger')]
     status.update({'result': 'imported', 'imported': result['imported'], 'updated': result['updated']})
     set_user_setting(db, user_id, f'sync.{source}', status)
@@ -6039,12 +6041,28 @@ def flash_sync_messages(messages):
         flash(message, category)
 
 
+def sync_error_message(label, exc):
+    """Flash text for a failed sync step. A SyncError is written for the user;
+    anything else shows (and logs) only its type and where it was raised: its
+    text, and the debugger's frame variables, can hold the pasted Revolut cURL,
+    a bank token or the Enable Banking key."""
+    if isinstance(exc, SyncError):
+        return f'{label}: {exc}'
+    frames = traceback.extract_tb(exc.__traceback__)
+    where = f'{frames[-1].filename}:{frames[-1].lineno}' if frames else '?'
+    app.logger.error('%s failed: %s at %s', label, type(exc).__name__, where)
+    return f'{label}: unexpected error ({type(exc).__name__}).'
+
+
 def run_sync_step(label, step):
-    """Run one connector, turning its SyncError into a flash-able message."""
+    """Run one connector, turning any failure into a flash-able message. Each
+    step commits its own work, so a failed step's leftovers are rolled back
+    rather than committed by the next step of /sync/all."""
     try:
         return step()
-    except SyncError as exc:
-        return [(f'{label}: {exc}', 'danger')]
+    except Exception as exc:
+        get_db().rollback()
+        return [(sync_error_message(label, exc), 'danger')]
 
 
 @app.route('/sync/revolut', methods=['POST'])
@@ -6086,8 +6104,8 @@ def sync_trade_republic_route():
 def sync_trade_republic_login():
     try:
         outcome = sync_connectors.trade_republic_login()
-    except SyncError as exc:
-        flash(f'Trade Republic: {exc}', 'danger')
+    except Exception as exc:
+        flash(sync_error_message('Trade Republic', exc), 'danger')
         return redirect(url_for('sync_page'))
     flash(
         'Trade Republic: session is still valid.' if outcome == 'already'
@@ -6109,8 +6127,8 @@ def sync_bank_connect(source):
         aspsp = client.find_aspsp(config['open_banking']['aspsp'], config['open_banking']['country'])
         state = sync_connectors.new_oauth_state()
         auth_url = client.start_authorization(aspsp, enable_banking_redirect_url(), state)
-    except SyncError as exc:
-        flash(f"{config['label']}: {exc}", 'danger')
+    except Exception as exc:
+        flash(sync_error_message(config['label'], exc), 'danger')
         return redirect(url_for('sync_page'))
     if urlsplit(auth_url or '').scheme != 'https':
         flash(f"{config['label']}: Enable Banking returned an unexpected login address.", 'danger')
@@ -6133,8 +6151,8 @@ def complete_bank_connection(code, state):
     label = BANK_IMPORT_SOURCES[source]['label']
     try:
         consent = enable_banking_client().create_session(code)
-    except SyncError as exc:
-        flash(f'{label}: {exc}', 'danger')
+    except Exception as exc:
+        flash(sync_error_message(label, exc), 'danger')
         return redirect(url_for('sync_page'))
     db = get_db()
     set_user_setting(db, current_user.id, f'enable_banking.{source}', consent)
@@ -6211,7 +6229,11 @@ def sync_upload(source):
         try:
             flash(run_mintos_import(db, current_user.id, settings), 'success')
         except ValueError as exc:
+            db.rollback()
             flash(f'Mintos: {exc}', 'danger')
+        except Exception as exc:
+            db.rollback()
+            flash(sync_error_message('Mintos', exc), 'danger')
         return redirect(url_for('sync_page'))
 
     config = BANK_IMPORT_SOURCES.get(source)
@@ -6236,7 +6258,8 @@ def sync_upload(source):
             continue
         if any(entry['name'] == filename and entry['row_count'] for entry in files):
             imported_any = True
-            flash_sync_messages(import_synced_source(db, current_user.id, key, filename))
+            flash_sync_messages(run_sync_step(
+                other['label'], lambda key=key: import_synced_source(db, current_user.id, key, filename)))
     if not imported_any:
         flash(f'Saved {filename}, but no rows were read from it. Check it on Bank Import.', 'warning')
     return redirect(url_for('sync_page'))

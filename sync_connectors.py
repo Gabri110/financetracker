@@ -11,6 +11,7 @@ import asyncio
 import calendar
 import csv
 import io
+import json
 import re
 import time
 import uuid
@@ -21,6 +22,9 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 HTTP_TIMEOUT = 20
+# Far above any real page of transactions; stops a broken or hostile answer
+# from filling memory.
+SYNC_MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 
 
 class SyncError(Exception):
@@ -30,6 +34,31 @@ class SyncError(Exception):
     def __init__(self, message, action=None):
         super().__init__(message)
         self.action = action
+
+
+def read_response_body(response, label):
+    """Body of a connector response (requested with stream=True), capped at
+    SYNC_MAX_RESPONSE_BYTES. Requests are sent with allow_redirects=False: a
+    redirect would carry the copied Revolut headers, or replay a POST body,
+    to wherever it points, so it is refused instead."""
+    try:
+        if 300 <= response.status_code < 400:
+            raise SyncError(f'{label} answered with a redirect (HTTP {response.status_code}); nothing was fetched.')
+        body = bytearray()
+        for chunk in response.iter_content(64 * 1024):
+            body += chunk
+            if len(body) > SYNC_MAX_RESPONSE_BYTES:
+                raise SyncError(f'{label} sent an unexpectedly large response; nothing was imported.')
+        return bytes(body)
+    finally:
+        response.close()
+
+
+def read_json_response(response, label):
+    try:
+        return json.loads(read_response_body(response, label))
+    except ValueError:
+        raise SyncError(f'{label} returned a non-JSON response (HTTP {response.status_code}).') from None
 
 
 def rows_to_csv_text(fieldnames, rows):
@@ -130,6 +159,8 @@ def fetch_revolut_transactions(session, since):
                 headers=headers,
                 params={**params, 'to': epoch},
                 timeout=HTTP_TIMEOUT,
+                allow_redirects=False,
+                stream=True,
             )
         except requests.RequestException as exc:
             # Only the error type: requests messages can quote header values
@@ -137,10 +168,7 @@ def fetch_revolut_transactions(session, since):
             raise SyncError(f'Revolut request failed ({type(exc).__name__}).')
         if response.status_code == 401:
             raise SyncError('The Revolut session expired. Copy a fresh cURL and try again right away.')
-        try:
-            payload = response.json()
-        except ValueError:
-            raise SyncError(f'Revolut returned a non-JSON response (HTTP {response.status_code}).')
+        payload = read_json_response(response, 'Revolut')
         if isinstance(payload, dict):
             if payload.get('code') == 9039:
                 raise SyncError('The Revolut session expired. Copy a fresh cURL and try again right away.')
@@ -460,6 +488,7 @@ def trade_republic_events_to_csv(raw_events):
 
 ENABLE_BANKING_API = 'https://api.enablebanking.com'
 ENABLE_BANKING_MAX_CONSENT_DAYS = 180
+ENABLE_BANKING_MAX_PAGES = 500
 OPEN_BANKING_CSV_FIELDS = [
     'account_key', 'account_uid', 'id', 'booking_date', 'value_date', 'amount', 'currency',
     'description', 'payee', 'status',
@@ -497,20 +526,29 @@ class EnableBankingClient:
                 f'{ENABLE_BANKING_API}{path}',
                 headers={'Authorization': f'Bearer {self._token()}'},
                 timeout=HTTP_TIMEOUT,
+                allow_redirects=False,
+                stream=True,
                 **kwargs,
             )
         except requests.RequestException as exc:
             # Error type only: the message can quote the Authorization header.
             raise SyncError(f'Enable Banking request failed ({type(exc).__name__}).')
         if response.status_code == 401 and path.startswith('/accounts'):
+            response.close()
             raise SyncError('The bank consent expired or was revoked. Reconnect the bank.', 'reconnect')
         if response.status_code >= 400:
+            body = read_response_body(response, 'Enable Banking')
             try:
-                detail = response.json().get('message') or response.text
+                payload = json.loads(body)
             except ValueError:
-                detail = response.text
+                payload = None
+            detail = payload.get('message') if isinstance(payload, dict) else None
+            detail = str(detail or body.decode('utf-8', 'replace'))
             raise SyncError(f'Enable Banking error {response.status_code}: {detail[:300]}')
-        return response.json()
+        payload = read_json_response(response, 'Enable Banking')
+        if not isinstance(payload, dict):
+            raise SyncError('Enable Banking returned an unexpected response.')
+        return payload
 
     def find_aspsp(self, name, country):
         aspsps = self._request('GET', '/aspsps', params={'country': country}).get('aspsps', [])
@@ -570,12 +608,16 @@ class EnableBankingClient:
     def fetch_transactions(self, account_uid, date_from):
         transactions = []
         params = {'date_from': date_from.isoformat()}
+        seen_keys = set()
         while True:
             page = self._request('GET', f'/accounts/{account_uid}/transactions', params=params)
             transactions.extend(page.get('transactions', []))
             continuation_key = page.get('continuation_key')
             if not continuation_key:
                 return transactions
+            if continuation_key in seen_keys or len(seen_keys) >= ENABLE_BANKING_MAX_PAGES:
+                raise SyncError('Enable Banking kept sending more pages; nothing was imported. Try again later.')
+            seen_keys.add(continuation_key)
             params = {'date_from': date_from.isoformat(), 'continuation_key': continuation_key}
 
 

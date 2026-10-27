@@ -134,8 +134,13 @@ In place (keep it that way; `tests/test_security.py` covers it):
 - `load_secret_key` refuses the placeholder keys published in old history.
 - CSV/XLSX exports neutralise formula-like text (`spreadsheet_safe`); `/import` and backup
   restores undo it exactly (`spreadsheet_unescape`).
-- Outbound fetches go through `fetch_url_bytes` (HTTPS only, size-capped). Price lookups still
-  tell Yahoo/Stooq which tickers you hold.
+- Price and ECB rate fetches go through `fetch_url_bytes` (HTTPS only, size-capped). The Sync
+  connectors call Revolut and Enable Banking with `requests`, `allow_redirects=False` and a size
+  cap (`read_response_body`); pytr does its own networking. Price lookups still tell Yahoo/Stooq
+  which tickers you hold.
+- A failing Sync step (`run_sync_step` / `sync_error_message`) is rolled back and flashes only
+  the exception type for anything but `SyncError`: exception text and debugger frames can hold
+  the pasted cURL or the Enable Banking key. Don't sync with `FLASK_DEBUG=1`.
 
 Deliberately **not** implemented (revisit before exposing the app): per-user import folders
 (`data/raw` is shared), ownership checks on every form ID, per-user exchange rates, and regex-rule
