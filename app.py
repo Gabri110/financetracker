@@ -57,16 +57,20 @@ PUBLIC_PLACEHOLDER_SECRET_KEYS = {
 SECRET_KEY_MIN_LENGTH = 16
 
 
+def check_secret_key(key, source, remedy):
+    if key.lower() in PUBLIC_PLACEHOLDER_SECRET_KEYS or len(key) < SECRET_KEY_MIN_LENGTH:
+        raise RuntimeError(
+            f'{source} is a published placeholder or shorter than '
+            f'{SECRET_KEY_MIN_LENGTH} characters. {remedy}'
+        )
+
+
 def load_secret_key():
     """Use SECRET_KEY from the environment, else a random key persisted in
     SECRET_KEY_FILE (default instance/secret_key)."""
     key = os.environ.get('SECRET_KEY', '').strip()
     if key:
-        if key.lower() in PUBLIC_PLACEHOLDER_SECRET_KEYS or len(key) < SECRET_KEY_MIN_LENGTH:
-            raise RuntimeError(
-                'SECRET_KEY is a published placeholder or shorter than '
-                f'{SECRET_KEY_MIN_LENGTH} characters. Unset it to use a generated key.'
-            )
+        check_secret_key(key, 'SECRET_KEY', 'Unset it to use a generated key.')
         return key
     path = os.environ.get('SECRET_KEY_FILE') or os.path.join(app.instance_path, 'secret_key')
     try:
@@ -74,7 +78,10 @@ def load_secret_key():
             key = handle.read().strip()
     except FileNotFoundError:
         key = ''
-    if not key:
+    if key:
+        # A hand-edited key file gets the same check as the environment variable.
+        check_secret_key(key, f'The key in {path}', 'Delete the file to have a new key generated.')
+    else:
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         key = secrets.token_hex(32)
         # Written to a private temp file, then linked into place: the key file never
