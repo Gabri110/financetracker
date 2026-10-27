@@ -1,13 +1,15 @@
 """Re-imports, the generic CSV import, backups, rules and deletes."""
 import csv
 import io
+import os
 import zipfile
+from datetime import datetime
 from decimal import Decimal
 
 import pytest
 
 import app as ft
-from tests.helpers import add_operation, make_account, make_holding, make_investment_account
+from tests.helpers import add_operation, make_account, make_holding, make_investment_account, write_xlsx
 
 
 def category_id(db, user_id, name):
@@ -216,6 +218,68 @@ def test_zip_backup_resaved_with_a_bom_restores(client, app, db, user_id, monkey
     other_id = db.execute("SELECT id FROM users WHERE username = 'b'").fetchone()['id']
     assert db.execute('SELECT COUNT(*) FROM accounts WHERE user_id = ?', (other_id,)).fetchone()[0] == 2
     assert db.execute('SELECT COUNT(*) FROM transactions WHERE user_id = ?', (other_id,)).fetchone()[0] == 3
+
+
+EDENRED_UPLOAD_NAME = 'Edenred_Movimientos_Cuenta_Restaurante_20260101.xlsx'
+
+
+def edenred_xlsx(tmp_path, amount):
+    path = write_xlsx(tmp_path / f'edenred_{amount}.xlsx', [
+        ['Movimientos'],
+        ['Fecha', 'Detalle', 'Importe'],
+        [datetime(2026, 1, 3, 13, 0), 'Bar Pepe - Madrid', amount],
+    ])
+    with open(path, 'rb') as handle:
+        return handle.read()
+
+
+def upload_to_sync(client, payload, name=EDENRED_UPLOAD_NAME):
+    return client.post('/sync/upload/edenred_restaurant', data={'file': (io.BytesIO(payload), name)},
+                       content_type='multipart/form-data', follow_redirects=True).get_data(as_text=True)
+
+
+def edenred_folder_entries():
+    return sorted(os.listdir(ft.BANK_IMPORT_SOURCES['edenred_restaurant']['folder']))
+
+
+def test_unreadable_upload_is_not_kept_and_the_source_still_imports(client, db, user_id, tmp_path):
+    account_id = make_account(db, user_id, 'Edenred')
+    ft.set_user_setting(db, user_id, 'bank_import.edenred_restaurant', {'account_id': account_id})
+    db.commit()
+
+    page = upload_to_sync(client, b'not really a spreadsheet')
+    assert 'The file was not added.' in page
+    assert edenred_folder_entries() == []
+
+    page = upload_to_sync(client, edenred_xlsx(tmp_path, 12.5))
+    assert 'Edenred Restaurante: imported 1 new' in page
+
+
+def test_a_broken_mobility_file_is_refused_from_the_restaurant_card(client, monkeypatch):
+    # As in the real config (conftest gives every source its own folder): both cards share one.
+    shared = ft.BANK_IMPORT_SOURCES['edenred_restaurant']['folder']
+    monkeypatch.setitem(ft.BANK_IMPORT_SOURCES['edenred_mobility'], 'folder', shared)
+    page = upload_to_sync(client, b'broken', name='Edenred_Movimientos_Cuenta_Movilidad_20260101.xlsx')
+    assert 'The file was not added.' in page
+    assert edenred_folder_entries() == []
+
+
+def test_same_name_uploads_keep_a_different_file_and_skip_an_identical_one(client, tmp_path):
+    first = edenred_xlsx(tmp_path, 12.5)
+    upload_to_sync(client, first)
+    upload_to_sync(client, first)
+    assert edenred_folder_entries() == [EDENRED_UPLOAD_NAME]
+
+    upload_to_sync(client, edenred_xlsx(tmp_path, 20))
+    assert edenred_folder_entries() == [EDENRED_UPLOAD_NAME, EDENRED_UPLOAD_NAME.replace('.xlsx', '_2.xlsx')]
+
+
+def test_bank_import_preview_does_not_keep_a_broken_upload(client):
+    page = client.post('/import/bank/preview', data={
+        'source': 'edenred_restaurant', 'new_file': (io.BytesIO(b'broken'), EDENRED_UPLOAD_NAME),
+    }, content_type='multipart/form-data', follow_redirects=True).get_data(as_text=True)
+    assert 'The file was not added.' in page
+    assert edenred_folder_entries() == []
 
 
 def add_rule(db, user_id, pattern, category, is_regex=0, match_field='description'):

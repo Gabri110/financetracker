@@ -10,6 +10,8 @@ import hashlib
 import threading
 import time
 import traceback
+import filecmp
+import shutil
 import zipfile
 import importlib
 import pathlib
@@ -4871,10 +4873,56 @@ def list_bank_import_files(source):
     )
 
 
+def parse_bank_file(source, path):
+    """Parse one statement file of a source: xlsx parsers take the path, CSV ones the text."""
+    parser = BANK_IMPORT_PARSERS[source]
+    if path.lower().endswith('.xlsx'):
+        return parser(path)
+    with open(path, encoding='utf-8-sig', newline='') as handle:
+        return parser(handle.read())
+
+
+def bank_folder_file_check(folder):
+    """Upload check for a bank folder: every source reading that folder must parse
+    the file (Edenred's two cards share one, and each parser skips the other's files)."""
+    sources = [key for key, config in BANK_IMPORT_SOURCES.items() if config['folder'] == folder]
+    return lambda path: [parse_bank_file(key, path) for key in sources]
+
+
+def store_checked_upload(upload, folder, filename, check):
+    """Save an uploaded statement into `folder` only once `check(path)` reads it:
+    a broken file left there would make every later import of that source fail.
+    A different file with the same name is kept and the upload gets a _2 suffix
+    (an identical one is not stored twice). Returns the stored name; raises
+    ValueError when the file can't be read."""
+    os.makedirs(folder, exist_ok=True)
+    # A subfolder (skipped by the file listings) keeps the real name, which
+    # parsers like Edenred's read the card product from.
+    staging = os.path.join(folder, f'.incoming-{secrets.token_hex(4)}')
+    os.makedirs(staging)
+    staged = os.path.join(staging, filename)
+    try:
+        upload.save(staged)
+        try:
+            check(staged)
+        except Exception as exc:
+            raise ValueError(f'Could not read {filename}: {exc}. The file was not added.') from None
+        stem, extension = os.path.splitext(filename)
+        name, suffix = filename, 1
+        while os.path.exists(os.path.join(folder, name)):
+            if filecmp.cmp(os.path.join(folder, name), staged, shallow=False):
+                return name
+            suffix += 1
+            name = f'{stem}_{suffix}{extension}'
+        os.replace(staged, os.path.join(folder, name))
+        return name
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def load_bank_source_rows(source):
     """Parse and merge every file found for a source; newest file wins per id."""
     config = BANK_IMPORT_SOURCES[source]
-    parser = BANK_IMPORT_PARSERS[source]
 
     merged_rows = {}
     merged_investments = {}
@@ -4885,13 +4933,8 @@ def load_bank_source_rows(source):
     # Sorted ascending: filenames carry the export date, so later files override
     # overlapping ids from earlier exports.
     for name in list_bank_import_files(source):
-        path = os.path.join(config['folder'], name)
         try:
-            if name.lower().endswith('.xlsx'):
-                parsed = parser(path)
-            else:
-                with open(path, encoding='utf-8-sig', newline='') as handle:
-                    parsed = parser(handle.read())
+            parsed = parse_bank_file(source, os.path.join(config['folder'], name))
         except Exception as exc:
             raise ValueError(f'Could not read {name}: {exc}')
 
@@ -5463,8 +5506,12 @@ def bank_import_preview():
         if not filename.lower().endswith(config['extensions']):
             flash(f"Only {' / '.join(config['extensions'])} files can be added here.", 'danger')
             return redirect(url_for('bank_import'))
-        os.makedirs(config['folder'], exist_ok=True)
-        upload.save(os.path.join(config['folder'], filename))
+        try:
+            filename = store_checked_upload(
+                upload, config['folder'], filename, bank_folder_file_check(config['folder']))
+        except ValueError as exc:
+            flash(str(exc), 'danger')
+            return redirect(url_for('bank_import'))
         flash(f"Added {filename} to the {config['label']} folder.", 'info')
 
     settings = parse_bank_import_settings_from_form(source)
@@ -5648,8 +5695,11 @@ def mintos_import_preview():
         if not filename.lower().endswith(MINTOS_EXTENSIONS):
             flash(f"Only {' / '.join(MINTOS_EXTENSIONS)} files can be added here.", 'danger')
             return redirect(url_for('mintos_import'))
-        os.makedirs(MINTOS_FOLDER, exist_ok=True)
-        upload.save(os.path.join(MINTOS_FOLDER, filename))
+        try:
+            filename = store_checked_upload(upload, MINTOS_FOLDER, filename, parse_mintos_xlsx)
+        except ValueError as exc:
+            flash(str(exc), 'danger')
+            return redirect(url_for('mintos_import'))
         flash(f'Added {filename} to the Mintos folder.', 'info')
 
     settings, error = parse_mintos_import_settings(db, current_user.id)
@@ -6231,8 +6281,11 @@ def sync_upload(source):
         if not filename.lower().endswith(MINTOS_EXTENSIONS):
             flash('Mintos statements must be .xlsx files.', 'danger')
             return redirect(url_for('sync_page'))
-        os.makedirs(MINTOS_FOLDER, exist_ok=True)
-        upload.save(os.path.join(MINTOS_FOLDER, filename))
+        try:
+            filename = store_checked_upload(upload, MINTOS_FOLDER, filename, parse_mintos_xlsx)
+        except ValueError as exc:
+            flash(f'Mintos: {exc}', 'danger')
+            return redirect(url_for('sync_page'))
         settings = get_user_setting(db, current_user.id, 'mintos_import', None)
         if not settings:
             flash(f'Saved {filename}. Import it once on Mintos Import to choose the holding.', 'warning')
@@ -6254,8 +6307,12 @@ def sync_upload(source):
     if not filename.lower().endswith(config['extensions']):
         flash(f"Only {' / '.join(config['extensions'])} files can be added here.", 'danger')
         return redirect(url_for('sync_page'))
-    os.makedirs(config['folder'], exist_ok=True)
-    upload.save(os.path.join(config['folder'], filename))
+    try:
+        filename = store_checked_upload(
+            upload, config['folder'], filename, bank_folder_file_check(config['folder']))
+    except ValueError as exc:
+        flash(f"{config['label']}: {exc}", 'danger')
+        return redirect(url_for('sync_page'))
     # Sources sharing the folder (Edenred restaurant + mobility) pick their
     # own files by name: import the one(s) that read rows from this file.
     imported_any = False
