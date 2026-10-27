@@ -79,6 +79,20 @@ def test_transfer_across_currencies_converts_when_blank(client, db, user_id):
     assert balance(db, user_id, eur) == 134  # 100 USD at 0.9 + 44
 
 
+def test_deleting_an_account_unlinks_the_other_transfer_leg(client, db, user_id):
+    checking = make_account(db, user_id, name='Checking')
+    savings = make_account(db, user_id, name='Savings', account_type='savings')
+    add(client, account_id=checking, transaction_type='transfer', amount='300', to_account_id=savings)
+
+    client.post(f'/accounts/{savings}/delete')
+
+    assert rows(db) == [(checking, 'transfer', -300.0, None)]
+    assert balance(db, user_id, checking) == -300
+    remaining = db.execute('SELECT id FROM transactions').fetchone()['id']
+    client.post(f'/transactions/{remaining}/delete')
+    assert rows(db) == []
+
+
 def test_cross_currency_transfer_without_a_rate_is_refused(client, db, user_id):
     eur = make_account(db, user_id, name='EUR', currency='EUR')
     yen = make_account(db, user_id, name='JPY', currency='JPY')  # the stubbed ECB has no JPY rate

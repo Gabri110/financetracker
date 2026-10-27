@@ -2794,6 +2794,13 @@ def delete_account_with_data(db, user_id, account_id):
         db.execute('DELETE FROM investment_valuations WHERE user_id = ? AND holding_id = ?', (user_id, holding_id))
     db.execute('DELETE FROM investment_operations WHERE user_id = ? AND account_id = ?', (user_id, account_id))
     db.execute('DELETE FROM investment_holdings WHERE user_id = ? AND account_id = ?', (user_id, account_id))
+    # The other leg of a transfer stays (the money did move in that account), but
+    # must stop pointing at a deleted row: editing or deleting it updates its peer.
+    db.execute(
+        '''UPDATE transactions SET transfer_peer_id = NULL
+           WHERE user_id = ? AND transfer_peer_id IN (SELECT id FROM transactions WHERE user_id = ? AND account_id = ?)''',
+        (user_id, user_id, account_id),
+    )
     db.execute('DELETE FROM transactions WHERE user_id = ? AND account_id = ?', (user_id, account_id))
     db.execute('DELETE FROM accounts WHERE id = ? AND user_id = ?', (account_id, user_id))
 
