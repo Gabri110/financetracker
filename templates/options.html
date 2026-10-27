@@ -14,6 +14,36 @@
 
 <div class="card mb-4">
     <div class="card-header">
+        <i class="bi bi-shield-lock"></i> Password
+    </div>
+    <div class="card-body">
+        <form method="POST" action="{{ url_for('change_password') }}" class="row g-3 align-items-end" data-allow-autocomplete>
+            <div class="col-md-3">
+                <label class="form-label" for="current_password">Current password</label>
+                <input type="password" class="form-control" id="current_password" name="current_password" required autocomplete="current-password">
+            </div>
+            <div class="col-md-3">
+                <label class="form-label" for="new_password">New password</label>
+                <input type="password" class="form-control" id="new_password" name="new_password" required minlength="{{ password_min_length }}" autocomplete="new-password">
+            </div>
+            <div class="col-md-3">
+                <label class="form-label" for="confirm_password">Repeat new password</label>
+                <input type="password" class="form-control" id="confirm_password" name="confirm_password" required minlength="{{ password_min_length }}" autocomplete="new-password">
+            </div>
+            <div class="col-md-3">
+                <button type="submit" class="btn btn-primary">
+                    <i class="bi bi-check-lg"></i> Change Password
+                </button>
+            </div>
+            <div class="col-12 text-muted small">
+                Changing the password (or logging out) signs out every other browser that was logged in.
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header">
         <i class="bi bi-currency-exchange"></i> Base Currency
     </div>
     <div class="card-body">

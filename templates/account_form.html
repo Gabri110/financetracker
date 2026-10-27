@@ -40,7 +40,7 @@
                             <input type="number" class="form-control" id="initial_balance" name="initial_balance"
                                    step="0.01" value="0" placeholder="0.00">
                         </div>
-                        <div class="form-text">Enter a negative value for credit cards or loans with existing balances.</div>
+                        <div class="form-text">The balance before the first transaction you will record or import. Negative for credit cards or loans with existing balances.</div>
                     </div>
                     {% endif %}
 
@@ -65,11 +65,21 @@
                                 </span>
                             </div>
 
+                            <div class="mb-3">
+                                <label for="opening_balance" class="form-label">Opening balance</label>
+                                <div class="input-group">
+                                    <span class="input-group-text">{{ account.currency }}</span>
+                                    <input type="number" class="form-control" id="opening_balance" name="opening_balance"
+                                           step="0.01" value="{{ "{:0.2f}".format(account.opening_balance or 0) }}">
+                                </div>
+                                <div class="form-text">The balance before the account's first transaction. Current balance = opening balance + its transactions.</div>
+                            </div>
+
                             <div class="form-check mb-2">
                                 <input class="form-check-input" type="checkbox" id="change_current_balance" name="change_current_balance"
                                        {% if request.form.get('change_current_balance') == 'on' %}checked{% endif %}>
                                 <label class="form-check-label" for="change_current_balance">
-                                    Change current balance
+                                    Set the current balance instead (e.g. the balance your bank shows)
                                 </label>
                             </div>
 
@@ -83,7 +93,7 @@
                                            placeholder="0.00">
                                 </div>
                                 <div class="form-text">
-                                    This creates one "Balance Adjustment" transaction dated to account opening date.
+                                    The opening balance is recalculated so the current balance matches; no transaction is created.
                                 </div>
                             </div>
                         </div>
@@ -112,8 +122,9 @@
         const checkbox = document.getElementById('change_current_balance');
         const container = document.getElementById('target-balance-container');
         const input = document.getElementById('target_current_balance');
+        const opening = document.getElementById('opening_balance');
 
-        if (!checkbox || !container || !input) {
+        if (!checkbox || !container || !input || !opening) {
             return;
         }
 
@@ -121,6 +132,7 @@
             const enabled = checkbox.checked;
             container.style.display = enabled ? 'block' : 'none';
             input.required = enabled;
+            opening.disabled = enabled;
         }
 
         checkbox.addEventListener('change', syncState);

@@ -39,6 +39,7 @@ All optional; a `.env` file in the project root is loaded automatically.
 |---|---|---|
 | `SECRET_KEY` | generated | Session signing key. When unset, a random key is created once and stored in `SECRET_KEY_FILE`. |
 | `SECRET_KEY_FILE` | `instance/secret_key` | Where the generated key is kept (`/data/secret_key` in Docker). |
+| `TRUSTED_HOSTS` | (none) | Extra host names the app answers to, comma-separated. `localhost` and `127.0.0.1` are always allowed; any other `Host` gets 400 (blocks DNS rebinding). Add a reverse-proxy name here. |
 | `DATABASE` | `finance.db` | Path to the SQLite database file. |
 | `DATA_DIR` | `data` | Folder holding the `raw/<bank>/` statement drop folders. |
 | `REGISTRATION_ENABLED` | `false` | `true` keeps registration open after the first user exists. |
@@ -58,7 +59,12 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
 - **Trade Republic** — uses the unofficial [pytr](https://github.com/pytr-org/pytr). Once, in a
   terminal inside the venv: `pytr login --v2 --store_credentials` (phone + PIN are stored by
   pytr in `~/.pytr`, not by this app). When the session expires, click "Log in" on the Sync page
-  and approve the push in the Trade Republic app.
+  and approve the push in the Trade Republic app. With "create investments" ticked on Bank
+  Import, buys, sells and dividends become investment operations; interest and Saveback rewards
+  stay income and are also booked as dividends of a "Trade Republic interest & Saveback" holding
+  (so they count in the portfolio return); the tax TR withholds on them is a separate expense
+  row ("Withholding tax", category text "Taxes") on the cash account. Each sync also sets holding prices from your TR
+  portfolio and warns when an imported quantity differs from TR's.
 - **Bankinter / ING** — open banking via [Enable Banking](https://enablebanking.com) (free
   "restricted" mode, only your own accounts):
   1. Sign up in the Enable Banking Control Panel and create a **production** application.
@@ -79,6 +85,8 @@ The app protects a single local user, not several users from each other: bank-st
 
 1. Keep registration closed (`REGISTRATION_ENABLED` unset).
 2. Run it with gunicorn behind a TLS reverse proxy and keep the app port bound to `127.0.0.1`.
+3. Add the proxy's host name to `TRUSTED_HOSTS` (e.g. `TRUSTED_HOSTS=finance.example.com`); any other
+   `Host` is answered with 400.
 
 ```bash
 gunicorn -w 2 -b 127.0.0.1:8000 app:app

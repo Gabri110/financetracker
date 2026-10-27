@@ -109,6 +109,37 @@ def test_parse_trade_republic_csv():
     assert buy['amount'] == Decimal('100.00')
 
 
+def test_parse_trade_republic_csv_investment_rows():
+    headers = TR_HEADERS + ['fee', 'tax']
+    text = csv_text(headers, [
+        ['s1', '2026-03-01', 'SELL', '59.00', 'EUR', 'TRADING', 'Sell', '', 'World ETF', 'IE00B4L5Y983', '1',
+         '60', 'FUND', '-1', ''],
+        ['d1', '2026-03-02', 'DIVIDEND', '10.00', 'EUR', 'CASH', 'Dividend', '', 'World ETF', 'IE00B4L5Y983', '',
+         '', '', '', '-1.90'],
+        ['i1', '2026-03-03', 'INTEREST_PAYMENT', '5.00', 'EUR', 'CASH', 'Interest', '', '', '', '', '', '', '',
+         '-0.95'],
+        ['b1', '2026-03-04', 'BENEFITS_SAVEBACK', '15.00', 'EUR', 'CASH', 'Saveback', '', '', '', '', '', '', '',
+         '-2.85'],
+        ['p1', '2026-03-05', 'PRIVATE_MARKET_BUY', '-50.00', 'EUR', 'CASH', 'Prepay', '', 'ELTIF', 'LU0000000001',
+         '', '', 'PRIVATE_FUND', '', ''],
+    ])
+    result = ft.parse_trade_republic_csv(text)
+    types = {row['id_transaction']: row['transaction_type'] for row in result['rows']}
+
+    # A sale moves money between the holding and cash: not income.
+    assert types == {'tr_s1': 'transfer', 'tr_d1': 'income', 'tr_i1': 'income', 'tr_b1': 'income',
+                     'tr_p1': 'transfer', 'tr_d1_tax': 'expense', 'tr_i1_tax': 'expense', 'tr_b1_tax': 'expense'}
+    # The withheld tax leaves the cash account as its own expense row.
+    amounts = {row['id_transaction']: row['amount'] for row in result['rows']}
+    assert (amounts['tr_i1'], amounts['tr_i1_tax']) == (Decimal('5.00'), Decimal('-0.95'))
+    assert [(row['operation'], row['fee'], row['tax']) for row in result['investment_rows']] == [
+        ('SELL', '-1', ''),
+        ('DIVIDEND', '', '-1.90'),
+        ('INTEREST_PAYMENT', '', '-0.95'),
+        ('BENEFITS_SAVEBACK', '', '-2.85'),
+    ]
+
+
 # --- B100 -----------------------------------------------------------------------
 
 B100_HEADERS = ['Fecha de Operación', 'Fecha valor', 'Detalle', 'Concepto', 'Cantidad',

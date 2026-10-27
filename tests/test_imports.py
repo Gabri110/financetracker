@@ -35,7 +35,8 @@ def test_bank_reimport_keeps_manual_category_and_type(app, db, user_id):
 
     assert (imported, updated, migrated, errors) == (0, 1, 0, [])
     row = db.execute('SELECT category_id, transaction_type, amount FROM transactions').fetchone()
-    assert (row['category_id'], row['transaction_type'], row['amount']) == (groceries, 'transfer', 4.0)
+    # A transfer keeps the bank's sign: money out of the account.
+    assert (row['category_id'], row['transaction_type'], row['amount']) == (groceries, 'transfer', -4.0)
 
 
 def test_bank_import_migrates_legacy_id(app, db, user_id):

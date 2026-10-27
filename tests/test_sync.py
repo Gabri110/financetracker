@@ -13,7 +13,7 @@ from werkzeug.utils import secure_filename
 import app as ft
 import sync_connectors
 from sync_connectors import SyncError
-from tests.helpers import csv_text, make_account, write_xlsx
+from tests.helpers import csv_text, make_account, make_investment_account, write_xlsx
 
 IBAN_A = 'ES1100000000000000000001'
 IBAN_B = 'ES2200000000000000000002'
@@ -130,9 +130,10 @@ def revolut(monkeypatch):
 
 @pytest.fixture
 def trade_republic(monkeypatch):
-    fake = SimpleNamespace(csv='')
+    fake = SimpleNamespace(csv='', positions=[])
     monkeypatch.setattr(sync_connectors, 'fetch_trade_republic_events', lambda since, cache_dir: [{}])
     monkeypatch.setattr(sync_connectors, 'trade_republic_events_to_csv', lambda events: (fake.csv, {}))
+    monkeypatch.setattr(sync_connectors, 'fetch_trade_republic_portfolio', lambda: list(fake.positions))
     return fake
 
 
@@ -382,29 +383,124 @@ def test_trade_republic_sync_refuses_ids_that_do_not_match_the_export(client, db
     assert len(transaction_rows(db)) == 7
 
 
+ISIN = 'IE00B4L5Y983'
+
+
+def tr_investment_csv():
+    """Buy, sell, dividend, interest and Saveback in the official-export format
+    (gross amounts, negative fee/tax)."""
+    def row(id_transaction, day, category, row_type, amount, **extra):
+        return {'datetime': f'2026-03-{day:02d}T10:00:00', 'date': f'2026-03-{day:02d}', 'category': category,
+                'type': row_type, 'amount': amount, 'currency': 'EUR', 'id_transaction': id_transaction, **extra}
+    trade = {'name': 'World ETF', 'symbol': ISIN, 'asset_class': 'FUND'}
+    return sync_connectors.rows_to_csv_text(sync_connectors.TRADE_REPUBLIC_CSV_FIELDS, [
+        row('buy', 1, 'TRADING', 'BUY', '-101.00', shares='2', price='50', fee='-1', **trade),
+        row('sell', 2, 'TRADING', 'SELL', '59.00', shares='1', price='60', fee='-1', **trade),
+        row('div', 3, 'CASH', 'DIVIDEND', '10.00', tax='-1.90', name='World ETF', symbol=ISIN),
+        row('int', 4, 'CASH', 'INTEREST_PAYMENT', '5.00', tax='-0.95'),
+        row('save', 5, 'CASH', 'BENEFITS_SAVEBACK', '15.00', tax='-2.85'),
+        row('sell2', 6, 'TRADING', 'SELL', '600.00', shares='10', price='60', **trade),
+    ])
+
+
+def tr_investment_settings(db, user_id):
+    return {
+        'account_id': make_account(db, user_id, 'Trade Republic'),
+        'investment_account_id': make_investment_account(db, user_id, 'TR Depot'),
+        'create_investments': True,
+    }
+
+
+def test_trade_republic_import_books_trades_dividends_interest_and_saveback(db, user_id):
+    write_source_file('trade_republic', '2026_03_10_export.csv', tr_investment_csv())
+    settings = tr_investment_settings(db, user_id)
+    result = import_with_settings(db, user_id, 'trade_republic', settings)
+    # The oversized second sell has no units to take from.
+    assert (result['ops_created'], result['holdings_created'], result['ops_unapplied']) == (5, 2, 1)
+
+    etf = db.execute('SELECT * FROM investment_holdings WHERE isin = ?', (ISIN,)).fetchone()
+    assert (etf['quantity'], etf['avg_cost'], etf['asset_class']) == (1.0, 50.5, 'ETF')  # fee in the cost
+    ops = {row['id_transaction']: row for row in db.execute('SELECT * FROM investment_operations')}
+    assert ops['tr_buy']['amount'] == 101.0
+    assert ops['tr_sell']['realized_gain'] == 8.5  # (60 - 50.5) * 1 - 1 fee
+    # Dividends, interest and Saveback are booked net of the withheld tax.
+    assert (ops['tr_div']['operation_type'], ops['tr_div']['amount'], ops['tr_div']['holding_id']) == (
+        'dividend', 8.1, etf['id'])
+    returns = db.execute("SELECT * FROM investment_holdings WHERE asset_class = 'Cash'").fetchone()
+    assert returns['asset_name'] == ft.TRADE_REPUBLIC_RETURNS_HOLDING and returns['quantity'] == 0
+    assert [(ops[key]['holding_id'], ops[key]['amount']) for key in ('tr_int', 'tr_save')] == [
+        (returns['id'], 4.05), (returns['id'], 12.15)]
+
+    data = ft.build_investment_dashboard_data(db, user_id, 'EUR')
+    assert round(data['realized_gain'], 2) == 8.5
+    by_name = {holding['asset_name']: holding for holding in data['holdings']}
+    assert by_name[ft.TRADE_REPUBLIC_RETURNS_HOLDING]['total_return_abs_base'] == 16.2
+    assert by_name[ft.TRADE_REPUBLIC_RETURNS_HOLDING]['current_value_base'] == 0
+
+    # Cash side: interest, Saveback and dividends stay income; the sale is a transfer.
+    types = {row[0]: row[2] for row in transaction_rows(db)}
+    assert types['tr_sell'] == 'transfer' and types['tr_int'] == 'income' and types['tr_save'] == 'income'
+    # Withheld tax is an expense on the cash account, so its balance is net.
+    assert {row[0]: (row[2], row[3]) for row in transaction_rows(db) if row[0].endswith('_tax')} == {
+        'tr_div_tax': ('expense', 1.9), 'tr_int_tax': ('expense', 0.95), 'tr_save_tax': ('expense', 2.85)}
+
+    again = import_with_settings(db, user_id, 'trade_republic', settings)
+    assert (again['ops_created'], again['ops_skipped']) == (0, 5)
+    assert db.execute('SELECT quantity FROM investment_holdings WHERE isin = ?', (ISIN,)).fetchone()[0] == 1.0
+
+
+def test_trade_republic_sync_takes_prices_from_the_portfolio(client, db, user_id, trade_republic):
+    settings = tr_investment_settings(db, user_id)
+    write_source_file('trade_republic', '2026_03_10_export.csv', tr_investment_csv())
+    import_with_settings(db, user_id, 'trade_republic', settings)
+
+    trade_republic.csv = tr_investment_csv()
+    trade_republic.positions = [
+        {'isin': ISIN, 'name': 'World ETF', 'quantity': Decimal('1.5'), 'price': Decimal('72.25')},
+        {'isin': 'DE0000000001', 'name': 'Other Fund', 'quantity': Decimal('3'), 'price': Decimal('10')},
+    ]
+    page = page_text(client.post('/sync/trade_republic', follow_redirects=True))
+    assert 'updated the price of 1 holdings' in page
+    assert 'World ETF (app 1, TR 1.5)' in page and 'Other Fund (not imported, TR has 3)' in page
+    assert db.execute('SELECT current_price FROM investment_holdings WHERE isin = ?', (ISIN,)).fetchone()[0] == 72.25
+
+
+def test_trade_republic_portfolio_failure_keeps_the_import(client, db, user_id, trade_republic, monkeypatch):
+    account_id = make_account(db, user_id, 'Trade Republic')
+    save_setting(db, user_id, 'bank_import.trade_republic', {'account_id': account_id})
+
+    def fail():
+        raise SyncError('socket closed')
+    monkeypatch.setattr(sync_connectors, 'fetch_trade_republic_portfolio', fail)
+    trade_republic.csv = tr_csv(['a1'])
+    page = page_text(client.post('/sync/trade_republic', follow_redirects=True))
+    assert 'prices not updated: socket closed' in page
+    assert len(transaction_rows(db)) == 1
+
+
 def test_bank_connection_checks_the_oauth_state(client, db, user_id, enable_banking):
     response = client.post('/sync/bank/bankinter/connect')
-    assert response.status_code == 302
-    assert response.headers['Location'].startswith('https://bank.example/auth')
+    # A forwarding page, not a 302: CSP form-action 'self' blocks POST redirects off-site.
+    assert response.status_code == 200
     [authorization] = enable_banking.authorizations
+    assert f'content="0;url=https://bank.example/auth?state={authorization["state"]}"' in response.get_data(as_text=True)
     assert authorization['aspsp'] == {'name': 'Bankinter', 'country': 'ES'}
     assert authorization['redirect_url'] == 'http://localhost/sync/callback'
 
     # A callback with another state (a link that didn't start here) is refused and
-    # uses up the pending state, so the original link can't be replayed either.
+    # leaves the pending connection alone, so a forged link can't cancel it.
     page = page_text(client.get('/sync/callback?code=good-code&state=forged', follow_redirects=True))
-    assert 'did not start here' in page
-    page = page_text(client.get(
-        f"/sync/callback?code=good-code&state={authorization['state']}", follow_redirects=True
-    ))
     assert 'did not start here' in page
     assert setting(db, user_id, 'enable_banking.bankinter') is None
 
-    client.post('/sync/bank/bankinter/connect')
-    state = enable_banking.authorizations[-1]['state']
+    state = authorization['state']
     page = page_text(client.get(f'/sync/callback?code=good-code&state={state}', follow_redirects=True))
     assert 'Bankinter: connected 1 account(s), consent valid until 2027-01-01' in page
     assert setting(db, user_id, 'enable_banking.bankinter') == CONSENT
+
+    # The state is used up: replaying the same callback is refused.
+    page = page_text(client.get(f'/sync/callback?code=good-code&state={state}', follow_redirects=True))
+    assert 'did not start here' in page
 
 
 def test_bank_connection_manual_callback_and_cancel(client, db, user_id, enable_banking):
@@ -417,8 +513,9 @@ def test_bank_connection_manual_callback_and_cancel(client, db, user_id, enable_
     assert setting(db, user_id, 'enable_banking.ing') == CONSENT
 
     client.post('/sync/bank/bankinter/connect')
+    state = enable_banking.authorizations[-1]['state']
     page = page_text(client.get(
-        '/sync/callback?error=access_denied&error_description=User+cancelled', follow_redirects=True
+        f'/sync/callback?error=access_denied&error_description=User+cancelled&state={state}', follow_redirects=True
     ))
     assert 'Bank connection cancelled: User cancelled' in page
     assert setting(db, user_id, 'enable_banking.bankinter') is None

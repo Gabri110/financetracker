@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from '_macros.html' import category_optgroups %}
+{% from '_macros.html' import category_optgroups, transaction_amount %}
 
 {% block title %}Clear Transactions - Personal Finance{% endblock %}
 
@@ -89,9 +89,7 @@
                             <small class="text-muted">{{ trans.account_name }}</small>
                         </div>
                         <div class="col-md-3 text-end">
-                            <strong class="{% if trans.transaction_type == 'income' %}amount-income{% else %}amount-expense{% endif %}">
-                                {% if trans.transaction_type == 'income' %}+{% else %}-{% endif %}{{ format_currency(trans.amount, trans.account_currency) }}
-                            </strong>
+                            {{ transaction_amount(trans, 'amount-income', 'amount-expense') }}
                         </div>
                     </div>
                 </div>

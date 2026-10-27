@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from '_macros.html' import transaction_amount %}
 
 {% block title %}Dashboard - Personal Finance{% endblock %}
 
@@ -138,9 +139,7 @@
                             <small class="text-muted">{{ trans.date }} &middot; {{ trans.account_name }}</small>
                         </div>
                         <div class="text-end">
-                            <span class="{% if trans.transaction_type == 'income' %}transaction-income{% else %}transaction-expense{% endif %}">
-                                {% if trans.transaction_type == 'income' %}+{% else %}-{% endif %}{{ format_currency(trans.amount, trans.account_currency) }}
-                            </span>
+                            {{ transaction_amount(trans, tag='span') }}
                         </div>
                     </div>
                     {% endfor %}

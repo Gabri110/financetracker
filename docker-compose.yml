@@ -16,6 +16,8 @@ services:
       # Optional: leave unset to use the key generated in /data/secret_key.
       - SECRET_KEY=${SECRET_KEY:-}
       - REGISTRATION_ENABLED=${REGISTRATION_ENABLED:-false}
+      # Extra host names (localhost/127.0.0.1 are always allowed), e.g. a reverse-proxy name.
+      - TRUSTED_HOSTS=${TRUSTED_HOSTS:-}
 
 volumes:
   finance_data:

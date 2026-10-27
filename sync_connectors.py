@@ -15,6 +15,7 @@ import re
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from urllib.parse import parse_qs, urlparse
 
 import requests
@@ -83,7 +84,7 @@ def parse_revolut_curl(curl_text):
     text = text.replace('\\\n', ' ').replace('\n', ' ')
 
     url_match = re.search(r"curl\s+(?:--url\s+)?['\"]([^'\"]+)", text)
-    if not url_match or 'revolut.com' not in url_match.group(1):
+    if not url_match or urlparse(url_match.group(1)).hostname != 'app.revolut.com':
         raise SyncError('That is not a cURL of an app.revolut.com request.')
     query = parse_qs(urlparse(url_match.group(1)).query)
 
@@ -130,11 +131,18 @@ def fetch_revolut_transactions(session, since):
                 params={**params, 'to': epoch},
                 timeout=HTTP_TIMEOUT,
             )
+        except requests.RequestException as exc:
+            # Only the error type: requests messages can quote header values
+            # (the session cookie), and flash messages live in the cookie.
+            raise SyncError(f'Revolut request failed ({type(exc).__name__}).')
+        if response.status_code == 401:
+            raise SyncError('The Revolut session expired. Copy a fresh cURL and try again right away.')
+        try:
             payload = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            raise SyncError(f'Revolut request failed: {exc}')
+        except ValueError:
+            raise SyncError(f'Revolut returned a non-JSON response (HTTP {response.status_code}).')
         if isinstance(payload, dict):
-            if payload.get('code') == 9039 or response.status_code == 401:
+            if payload.get('code') == 9039:
                 raise SyncError('The Revolut session expired. Copy a fresh cURL and try again right away.')
             raise SyncError(f"Revolut returned an error: {payload.get('message') or payload}")
         for transaction in payload:
@@ -324,6 +332,33 @@ def fetch_trade_republic_events(since, cache_dir):
     return timeline.events
 
 
+def fetch_trade_republic_portfolio():
+    """Current positions TR quotes a price for, as [{isin, name, quantity, price}]
+    (Decimals). Unquoted ones (e.g. private-market funds) are left out."""
+    try:
+        from pytr.portfolio import Portfolio
+    except ImportError:
+        raise SyncError('pytr is not installed. Run: pip install -r requirements.txt')
+    tr = _trade_republic_api()
+    if not tr.resume_websession():
+        raise SyncError('The Trade Republic session expired.', 'login')
+    tr.subscriptions.clear()
+    portfolio = Portfolio(tr)
+    try:
+        asyncio.run(portfolio.portfolio_loop())
+    except Exception as exc:  # websocket / API changes surface as many types
+        raise SyncError(f'Trade Republic portfolio fetch failed (pytr may need an update): {exc}')
+    return [
+        {
+            'isin': pos['instrumentId'],
+            'name': pos.get('name') or pos['instrumentId'],
+            'quantity': Decimal(str(pos.get('netSize') or 0)),
+            'price': Decimal(str(pos['price'])),
+        }
+        for pos in portfolio.positions
+    ]
+
+
 def trade_republic_events_to_csv(raw_events):
     """Map pytr timeline events to TR official-export rows.
     Returns (csv_text, skipped_counts)."""
@@ -350,6 +385,10 @@ def trade_republic_events_to_csv(raw_events):
             skip(f'no amount {event_type}')
             continue
         timestamp = event.date.replace(tzinfo=None)
+        # Official-export signs: fee/tax are negative, and income amounts are
+        # gross (pytr's value is the net cash movement).
+        fee = -abs(event.fees) if event.fees else None
+        tax = -abs(event.taxes) if event.taxes else None
         base = {
             'datetime': timestamp.isoformat(timespec='seconds'),
             'date': timestamp.date().isoformat(),
@@ -357,15 +396,19 @@ def trade_republic_events_to_csv(raw_events):
             'name': event.title,
             'description': ' - '.join(part for part in (raw.get('title'), raw.get('subtitle')) if part),
             'id_transaction': raw['id'],
-            'fee': event.fees,
-            'tax': event.taxes,
+            'fee': fee,
+            'tax': tax,
         }
 
         def trade_row(row_type, amount, asset_class='', **extra):
             shares = abs(event.shares) if event.shares else None
             price = None
             if shares and value:
-                price = round((abs(value) - abs(event.fees or 0)) / shares, 6)
+                # Buys pay the fee on top; sell proceeds arrive net of fee and tax.
+                if value < 0:
+                    price = round((abs(value) - abs(fee or 0)) / shares, 6)
+                else:
+                    price = round((value + abs(fee or 0) + abs(tax or 0)) / shares, 6)
             return {
                 **base, 'category': 'TRADING', 'type': row_type, 'amount': amount,
                 'symbol': event.isin or '', 'shares': shares, 'price': price,
@@ -383,9 +426,10 @@ def trade_republic_events_to_csv(raw_events):
             rows.append({**base, 'category': 'CASH', 'type': 'TRANSFER_OUTBOUND', 'amount': value,
                          'counterparty_name': raw.get('subtitle') or ''})
         elif event_type in TR_INTEREST_EVENTS:
-            rows.append({**base, 'category': 'CASH', 'type': 'INTEREST_PAYMENT', 'amount': value})
+            rows.append({**base, 'category': 'CASH', 'type': 'INTEREST_PAYMENT', 'amount': value + abs(tax or 0)})
         elif event_type in TR_DIVIDEND_EVENTS:
-            rows.append({**base, 'category': 'CASH', 'type': 'DIVIDEND', 'amount': value})
+            rows.append({**base, 'category': 'CASH', 'type': 'DIVIDEND', 'amount': value + abs(tax or 0),
+                         'symbol': event.isin or ''})
         elif event_type in TR_TAX_EVENTS:
             rows.append({**base, 'category': 'CASH', 'type': 'TAX_REFUND', 'amount': value})
         elif event_type in TR_SAVEBACK_EVENTS:
@@ -456,7 +500,8 @@ class EnableBankingClient:
                 **kwargs,
             )
         except requests.RequestException as exc:
-            raise SyncError(f'Enable Banking request failed: {exc}')
+            # Error type only: the message can quote the Authorization header.
+            raise SyncError(f'Enable Banking request failed ({type(exc).__name__}).')
         if response.status_code == 401 and path.startswith('/accounts'):
             raise SyncError('The bank consent expired or was revoked. Reconnect the bank.', 'reconnect')
         if response.status_code >= 400:
@@ -473,9 +518,12 @@ class EnableBankingClient:
         for aspsp in aspsps:
             if aspsp.get('name', '').lower() == wanted:
                 return aspsp
-        for aspsp in aspsps:
-            if wanted in aspsp.get('name', '').lower():
-                return aspsp
+        # Whole-word and unambiguous only: a plain substring test would match
+        # 'ing' inside other banks' names and send the login to the wrong bank.
+        word = re.compile(rf'\b{re.escape(wanted)}\b')
+        candidates = [aspsp for aspsp in aspsps if word.search(aspsp.get('name', '').lower())]
+        if len(candidates) == 1:
+            return candidates[0]
         names = ', '.join(sorted(a.get('name', '') for a in aspsps))
         raise SyncError(f'{name} is not available via Enable Banking in {country}. Available: {names[:500]}')
 

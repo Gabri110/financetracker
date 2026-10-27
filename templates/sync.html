@@ -66,6 +66,7 @@
                 <form method="POST" action="{{ url_for('sync_revolut_route') }}">
                     <label class="form-label" for="revolut-curl">Revolut session (cURL)</label>
                     <textarea class="form-control font-monospace small" id="revolut-curl" name="curl" rows="3"
+                              autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-gramm="false"
                               placeholder="curl 'https://app.revolut.com/api/retail/user/current/transactions/last?...' -H ..."></textarea>
                     <div class="form-text mb-2">
                         Log in at <a href="https://app.revolut.com" target="_blank" rel="noopener">app.revolut.com</a>, open DevTools (F12) → Network,

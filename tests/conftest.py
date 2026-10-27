@@ -2,7 +2,7 @@
 import os
 import sqlite3
 
-os.environ.setdefault('SECRET_KEY', 'test-secret')
+os.environ.setdefault('SECRET_KEY', 'test-secret-key-for-pytest-only')
 
 import pytest
 
@@ -30,6 +30,7 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(ft, 'MINTOS_FOLDER', str(mintos_dir))
     monkeypatch.setattr(ft, 'fetch_ecb_rates_for_base', fake_fetch_rates)
     monkeypatch.setattr(ft, '_last_rate_sync_attempt', {})
+    monkeypatch.setattr(ft, 'LOGIN_FAILURES', {})
 
     flask_app = ft.app
     flask_app.config.update(TESTING=True, DATABASE=str(tmp_path / 'test.db'))

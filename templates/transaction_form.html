@@ -57,13 +57,45 @@
                         </select>
                     </div>
 
+                    <div id="transfer-fields" class="mb-3 p-3 bg-light rounded">
+                        {% if not transaction %}
+                        <label for="to_account_id" class="form-label">To account</label>
+                        <select class="form-select" id="to_account_id" name="to_account_id">
+                            <option value="">Outside FinanceTracker (money only leaves the account above)</option>
+                            {% for account in accounts %}
+                            <option value="{{ account.id }}">{{ account.name }} ({{ account.currency }})</option>
+                            {% endfor %}
+                        </select>
+                        <div class="form-text">Money leaves the account above and arrives here; it isn't income or an expense.</div>
+                        <label for="to_amount" class="form-label mt-2">Amount received</label>
+                        <input type="number" class="form-control" id="to_amount" name="to_amount" step="0.01" min="0" placeholder="Only if the currencies differ">
+                        <div class="form-text">In the destination account's currency. Blank = converted at the stored exchange rate.</div>
+                        {% elif peer %}
+                        <div class="mb-0">
+                            <i class="bi bi-link-45deg"></i>
+                            Linked transfer {{ 'to' if transaction.amount < 0 else 'from' }} <strong>{{ peer.account_name }}</strong>
+                            ({{ format_currency(peer.amount | abs, peer.account_currency) }}).
+                            Changes to amount, date, payee, category and notes update both legs; deleting removes both.
+                        </div>
+                        {% else %}
+                        {% set incoming = (transaction.transaction_type == 'transfer' and transaction.amount > 0) or transaction.transaction_type == 'income' %}
+                        <label class="form-label">Direction</label>
+                        <div class="btn-group w-100" role="group">
+                            <input type="radio" class="btn-check" name="transfer_direction" id="direction_out" value="out" {% if not incoming %}checked{% endif %}>
+                            <label class="btn btn-outline-secondary" for="direction_out">Out of this account</label>
+                            <input type="radio" class="btn-check" name="transfer_direction" id="direction_in" value="in" {% if incoming %}checked{% endif %}>
+                            <label class="btn btn-outline-secondary" for="direction_in">Into this account</label>
+                        </div>
+                        {% endif %}
+                    </div>
+
                     <div class="mb-3">
                         <label for="amount" class="form-label">Amount *</label>
                         <div class="input-group">
                             <span class="input-group-text">$</span>
                             <input type="number" class="form-control" id="amount" name="amount"
                                    step="0.01" min="0.01" required
-                                   value="{{ transaction.amount if transaction else '' }}"
+                                   value="{{ transaction.amount | abs if transaction else '' }}"
                                    placeholder="0.00">
                         </div>
                     </div>
@@ -109,4 +141,24 @@
         </div>
     </div>
 </div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    (function () {
+        const fields = document.getElementById('transfer-fields');
+        const radios = document.querySelectorAll('input[name="transaction_type"]');
+        if (!fields) {
+            return;
+        }
+
+        function syncState() {
+            const transfer = document.getElementById('type_transfer').checked;
+            fields.style.display = transfer ? 'block' : 'none';
+        }
+
+        radios.forEach(function (radio) { radio.addEventListener('change', syncState); });
+        syncState();
+    })();
+</script>
 {% endblock %}

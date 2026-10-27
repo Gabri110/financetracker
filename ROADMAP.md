@@ -4,7 +4,7 @@ Working through these one by one. Status: `TODO` → `IN PROGRESS` → `DONE`.
 
 ---
 
-## 1. Transfers aren't real transfers  `TODO`
+## 1. Transfers aren't real transfers  `DONE` (audit notes below still open)
 
 **Problem:** `transfer` exists as a transaction *type*, but a transfer is a single row tied
 to one account, and the balance calculation ignores it (`ELSE 0` in the income/expense sum at
@@ -18,7 +18,13 @@ reports.
 **Touch points:** `transactions` schema, add/edit transaction form, balance aggregation
 (`dashboard`, accounts list), import flow (already detects transfer-like categories).
 
-**Audit notes (2026-10):**
+**Done (2026-10):** a transfer row's amount is signed (+ into the account, - out of it) and
+counts in the balance; importers store the bank's sign. The transaction form books a transfer
+as two legs linked by `transfer_peer_id` (edits and deletes keep them in step; blank "amount
+received" converts across currencies). Rows imported before this were unsigned: re-run the
+bank imports once to restore their direction.
+
+**Audit notes (2026-10), still open:**
 - `is_transfer_like_category` matches the substring "transfer", so Revolut's generic
   "transfers" category (also used for payments to *other people*) forces real spending to
   type transfer and out of expenses/budgets (`upsert_bank_transactions`).
@@ -34,7 +40,7 @@ reports.
 
 ---
 
-## 2. Opening / initial balances are ignored  `TODO`
+## 2. Opening / initial balances are ignored  `DONE`
 
 **Problem:** `accounts.balance` column exists (`app.py:152`) but every displayed balance is
 recomputed purely as `income − expense` from transactions (`app.py:1870`). A starting balance
@@ -45,6 +51,12 @@ The `balance` column is effectively dead.
 keep an `opening_balance` field (cleaner) vs. reusing `balance`.
 
 **Touch points:** account create/edit form, balance aggregation everywhere it's computed.
+
+**Done (2026-10):** `accounts.opening_balance` (the old `balance` column stays unused).
+Balance = opening balance + income - expense + signed transfers. The account form edits it
+directly or derives it from a target current balance; the old synthetic 'Opening Balance' /
+'Balance Adjustment' transactions were folded into it (migration 7), so they no longer show
+up as income or expense. Backups export and restore `OPENING_BALANCE`.
 
 ---
 
@@ -77,8 +89,10 @@ From `TODO.md`, still open:
 investments dashboard.
 
 **Audit notes (2026-10):**
-- Trade Republic: only BUY becomes an investment operation; SELL and DIVIDEND rows fall
-  through to income/expense, holdings never decrease, and the `fee`/`tax` columns are ignored.
+- Trade Republic: BUY/SELL/DIVIDEND, interest and Saveback now become investment operations
+  (fees in the cost, fee + tax in realized gains), and the tax withheld on interest, Saveback and
+  dividends is booked on the cash account as a separate expense. Still open: sells imported after
+  the fact use today's average cost.
 - Mintos: withdrawals and other unknown transaction types are skipped by `parse_mintos_xlsx`,
   so value is overstated and cost basis never decreases. The current Mintos holding's stored
   valuation returns are off by roughly the withdrawn amount (totals and YTD are now derived

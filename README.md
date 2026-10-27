@@ -58,6 +58,7 @@ Everything is optional. Copy `.env.example` to `.env` (it is loaded automaticall
 |----------|-------------|---------|
 | `SECRET_KEY` | Session signing key | generated once and stored in `instance/secret_key` |
 | `SECRET_KEY_FILE` | Where the generated key is stored | `instance/secret_key` |
+| `TRUSTED_HOSTS` | Extra host names the app answers to (others get 400) | `localhost,127.0.0.1` always allowed |
 | `DATABASE` | SQLite database path | `finance.db` |
 | `DATA_DIR` | Folder holding `raw/<bank>/` statement drop folders | `data` |
 | `REGISTRATION_ENABLED` | Keep registration open after the first user | `false` |
@@ -136,7 +137,7 @@ See [`desktop/README.md`](desktop/README.md) for build instructions.
 
 ## Security Notes
 
-The web app is designed for a single user on `localhost`. It has a CSRF origin check, a generated secret key and closed registration, but it does **not** isolate multiple users from each other (shared import folders, global exchange rates). Put it behind a TLS reverse proxy and review [`INSTALL.md`](INSTALL.md) before exposing it to a network.
+The web app is designed for a single user on `localhost`. It has a host allow-list (`TRUSTED_HOSTS`, against DNS rebinding), a CSRF origin and fetch-metadata check, a Content-Security-Policy and no-store caching, revocable sessions (logout and password change sign out every copy of the cookie), login throttling, a generated secret key, closed registration and formula-safe spreadsheet exports. It does **not** isolate multiple users from each other (shared import folders, global exchange rates). Put it behind a TLS reverse proxy, add its host name to `TRUSTED_HOSTS` and review [`INSTALL.md`](INSTALL.md) before exposing it to a network.
 
 ## Tech Stack
 

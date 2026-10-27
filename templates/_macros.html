@@ -1,4 +1,4 @@
-{# Shared form fragments. Import with: {% from '_macros.html' import category_optgroups %} #}
+{# Shared fragments. Import with: {% from '_macros.html' import category_optgroups, transaction_amount %} #}
 
 {% set CATEGORY_GROUP_LABELS = {'income': 'Income', 'expense': 'Expenses', 'transfer': 'Transfers'} %}
 
@@ -11,4 +11,13 @@
     {% endfor %}
 </optgroup>
 {% endfor %}
+{% endmacro %}
+
+{# A transaction's effect on its account, signed: income +, expense -, transfers
+   by their own sign (+ in, - out). Transfers are neither colour. #}
+{% macro transaction_amount(trans, income_class='transaction-income', expense_class='transaction-expense', tag='strong') %}
+{% set value = signed_amount(trans) %}
+<{{ tag }} class="{% if trans.transaction_type == 'transfer' %}text-secondary{% elif value >= 0 %}{{ income_class }}{% else %}{{ expense_class }}{% endif %}">
+    {{ '+' if value >= 0 else '-' }}{{ format_currency(value | abs, trans.account_currency) }}
+</{{ tag }}>
 {% endmacro %}

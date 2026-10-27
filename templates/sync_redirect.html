@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+
+{% block title %}Connecting {{ label }} - Personal Finance{% endblock %}
+
+{% block extra_css %}
+<meta http-equiv="refresh" content="0;url={{ auth_url }}">
+{% endblock %}
+
+{% block content %}
+<div class="card">
+    <div class="card-body">
+        <p class="mb-2">Opening the {{ label }} login page&hellip;</p>
+        <a class="btn btn-primary" href="{{ auth_url }}" rel="noreferrer">Continue to {{ label }}</a>
+    </div>
+</div>
+{% endblock %}

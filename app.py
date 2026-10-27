@@ -1,11 +1,14 @@
 import os
 import csv
+import hmac
 import io
 import json
 import re
 import secrets
 import sqlite3
 import hashlib
+import threading
+import time
 import zipfile
 import importlib
 import pathlib
@@ -38,11 +41,31 @@ def hash_password(password):
 app = Flask(__name__)
 
 
+# Placeholder keys published in this repo's history (old code, docker-compose,
+# .env.example). Anyone can sign a session cookie with them, so never accept one.
+PUBLIC_PLACEHOLDER_SECRET_KEYS = {
+    'dev-secret-key-change-in-production',
+    'change-this-in-production',
+    'your-secret-key-change-this-in-production',
+    'your-random-secret-key',
+    'your-secret-key-here',
+    'change-me',
+    'changeme',
+    'secret',
+}
+SECRET_KEY_MIN_LENGTH = 16
+
+
 def load_secret_key():
     """Use SECRET_KEY from the environment, else a random key persisted in
     SECRET_KEY_FILE (default instance/secret_key)."""
     key = os.environ.get('SECRET_KEY', '').strip()
     if key:
+        if key.lower() in PUBLIC_PLACEHOLDER_SECRET_KEYS or len(key) < SECRET_KEY_MIN_LENGTH:
+            raise RuntimeError(
+                'SECRET_KEY is a published placeholder or shorter than '
+                f'{SECRET_KEY_MIN_LENGTH} characters. Unset it to use a generated key.'
+            )
         return key
     path = os.environ.get('SECRET_KEY_FILE') or os.path.join(app.instance_path, 'secret_key')
     try:
@@ -53,8 +76,27 @@ def load_secret_key():
     if not key:
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         key = secrets.token_hex(32)
-        with open(path, 'w', encoding='utf-8') as handle:
+        # Written to a private temp file, then linked into place: the key file never
+        # exists empty, and when two gunicorn workers race, both use the winner's key.
+        tmp = f'{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
             handle.write(key)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                with open(path, encoding='utf-8') as handle:
+                    existing = handle.read().strip()
+                if existing:
+                    key = existing
+                else:
+                    os.replace(tmp, path)  # an empty file left by an old crash
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
     return key
 
 
@@ -62,10 +104,26 @@ app.config['SECRET_KEY'] = load_secret_key()
 app.config['DATABASE'] = os.environ.get('DATABASE', 'finance.db')
 # Registration is open until the first user exists; REGISTRATION_ENABLED=true keeps it open.
 app.config['REGISTRATION_ENABLED'] = os.environ.get('REGISTRATION_ENABLED', '').lower() == 'true'
+# Host allow-list: a DNS-rebinding site (attacker.example -> 127.0.0.1) gets a 400
+# instead of same-origin access. Add a reverse-proxy name via TRUSTED_HOSTS=a,b.
+def parse_trusted_hosts(value):
+    """localhost is always included: a rebinding attacker's Host is their own domain,
+    and the Docker healthcheck uses localhost. A blank value never turns the check off."""
+    extra = [host.strip() for host in (value or '').split(',') if host.strip()]
+    return ['localhost', '127.0.0.1'] + [host for host in extra if host not in ('localhost', '127.0.0.1')]
+
+
+app.config['TRUSTED_HOSTS'] = parse_trusted_hosts(os.environ.get('TRUSTED_HOSTS'))
+# A dedicated name: other apps on localhost (any port) would clobber 'session'.
+app.config['SESSION_COOKIE_NAME'] = 'financetracker_session'
+app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+# Also bounds how long a copied cookie stays valid (signature max age).
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=12)
 app.config['MAX_CONTENT_LENGTH'] = 25 * 1024 * 1024
 BACKUP_MAX_MEMBERS = 500
 BACKUP_MAX_MEMBER_BYTES = 50 * 1024 * 1024
+BACKUP_MAX_TOTAL_BYTES = 200 * 1024 * 1024
 CATEGORY_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
 DEFAULT_CATEGORY_COLOR = '#6c757d'
 
@@ -87,6 +145,7 @@ INVESTMENT_ASSET_CLASSES = (
     'Fixed Income Fund',
     'Private Equity Fund',
     'Mintos Lending',
+    'Cash',
 )
 # Classes whose value moves through manual/imported "evolution" valuations rather
 # than market prices; their returns are read from investment_valuations.
@@ -187,7 +246,11 @@ TRADE_REPUBLIC_INCOME_TYPES = {
     'INTEREST_PAYMENT',
     'BENEFITS_SAVEBACK',
 }
-TRADE_REPUBLIC_BUY_TYPES = {'BUY', 'PRIVATE_MARKET_BUY'}
+TRADE_REPUBLIC_TRADE_TYPES = {'BUY', 'SELL', 'PRIVATE_MARKET_BUY'}
+# Cash income that is also an investment return: booked as a dividend on one
+# 'Cash' holding per investment account, so it shows in the portfolio return.
+TRADE_REPUBLIC_RETURN_TYPES = {'INTEREST_PAYMENT', 'BENEFITS_SAVEBACK'}
+TRADE_REPUBLIC_RETURNS_HOLDING = 'Trade Republic interest & Saveback'
 TRADE_REPUBLIC_ASSET_CLASS_MAP = {
     'MUTUAL_FUND': 'IF',
     'PRIVATE_FUND': 'Private Equity Fund',
@@ -284,6 +347,8 @@ def get_db():
     if 'db' not in g:
         g.db = sqlite3.connect(app.config['DATABASE'])
         g.db.row_factory = sqlite3.Row
+        # Deleted rows are overwritten instead of lingering in free pages (and backups).
+        g.db.execute('PRAGMA secure_delete = ON')
     return g.db
 
 
@@ -525,11 +590,61 @@ def migrate_external_ids_for_manual_rows(db):
     )
 
 
+def migrate_add_session_tokens(db):
+    """Per-user token stored in the session cookie; rotating it (logout,
+    password change) invalidates every copy of older cookies."""
+    add_column_if_missing(db, 'users', 'session_token', 'TEXT')
+
+
+def migrate_normalize_category_colors(db):
+    """Colors saved before #rrggbb validation existed are rendered into style attributes."""
+    for row in db.execute('SELECT id, color FROM categories').fetchall():
+        color = normalize_category_color(row['color'])
+        if color != row['color']:
+            db.execute('UPDATE categories SET color = ? WHERE id = ?', (color, row['id']))
+
+
+def migrate_opening_balances_and_transfer_legs(db):
+    """Balances become opening_balance + income - expense + transfers, where a
+    transfer's amount is signed (+ into the account, - out of it) and the two legs
+    of a transfer between own accounts point at each other via transfer_peer_id.
+
+    The synthetic rows older code wrote to fake a starting balance (an 'Opening
+    Balance' income/expense at account creation, 'Balance Adjustment' rows from the
+    edit form) are folded into opening_balance, so they stop counting as income or
+    expense in reports. Old transfer rows stay positive: their direction was never
+    stored, and re-importing the bank statements restores it."""
+    add_column_if_missing(db, 'accounts', 'opening_balance', 'REAL NOT NULL DEFAULT 0')
+    add_column_if_missing(db, 'transactions', 'transfer_peer_id', 'INTEGER')
+    synthetic_rows = db.execute(
+        """SELECT t.id, t.account_id, t.transaction_type, t.amount, t.description, a.balance
+           FROM transactions t JOIN accounts a ON a.id = t.account_id
+           WHERE t.transaction_type IN ('income', 'expense')
+             AND ((t.description = 'Opening Balance' AND t.category_id IS NULL
+                   AND COALESCE(t.payee, '') = '')
+                  OR (t.description = 'Balance Adjustment' AND t.payee = 'System Adjustment'))"""
+    ).fetchall()
+    for row in synthetic_rows:
+        signed = row['amount'] if row['transaction_type'] == 'income' else -row['amount']
+        # The account form stored the same initial balance in accounts.balance: only
+        # fold an 'Opening Balance' row that matches it (anything else is a real row).
+        if row['description'] == 'Opening Balance' and abs((row['balance'] or 0) - signed) > 0.005:
+            continue
+        db.execute(
+            'UPDATE accounts SET opening_balance = opening_balance + ? WHERE id = ?',
+            (signed, row['account_id']),
+        )
+        db.execute('DELETE FROM transactions WHERE id = ?', (row['id'],))
+
+
 MIGRATIONS = [
     migrate_add_late_columns,
     migrate_add_indexes,
     migrate_drop_synthetic_return_ops,
     migrate_external_ids_for_manual_rows,
+    migrate_add_session_tokens,
+    migrate_normalize_category_colors,
+    migrate_opening_balances_and_transfer_legs,
 ]
 
 
@@ -587,10 +702,35 @@ def set_user_setting(db, user_id, key, value):
     )
 
 
+HTTP_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+
+class HttpsOnlyRedirectHandler(urllib_request.HTTPRedirectHandler):
+    """Price and rate lookups must stay on HTTPS, even across redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != 'https':
+            raise HTTPError(newurl, code, 'Refusing a redirect away from HTTPS', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+HTTPS_OPENER = urllib_request.build_opener(HttpsOnlyRedirectHandler)
+
+
+def fetch_url_bytes(url_or_request):
+    url = url_or_request.full_url if isinstance(url_or_request, urllib_request.Request) else url_or_request
+    if urlsplit(url).scheme != 'https':
+        raise ValueError(f'Refusing a non-HTTPS request to {url}')
+    with HTTPS_OPENER.open(url_or_request, timeout=8) as response:
+        payload = response.read(HTTP_MAX_RESPONSE_BYTES + 1)
+    if len(payload) > HTTP_MAX_RESPONSE_BYTES:
+        raise ValueError('Response too large')
+    return payload
+
+
 def fetch_ecb_rates_for_base(base_currency):
     base_currency = normalize_currency(base_currency)
-    with urllib_request.urlopen(ECB_RATES_URL, timeout=8) as response:
-        xml_content = response.read()
+    xml_content = fetch_url_bytes(ECB_RATES_URL)
 
     root = ET.fromstring(xml_content)
     cube_nodes = root.findall('.//{*}Cube[@currency][@rate]')
@@ -806,14 +946,12 @@ def persist_symbol(identifier, symbol, source='yahoo'):
 
 def fetch_json_with_headers(url):
     request_obj = urllib_request.Request(url, headers=HTTP_BROWSER_HEADERS)
-    with urllib_request.urlopen(request_obj, timeout=8) as response:
-        return json.loads(response.read().decode('utf-8'))
+    return json.loads(fetch_url_bytes(request_obj).decode('utf-8'))
 
 
 def fetch_text_with_headers(url):
     request_obj = urllib_request.Request(url, headers=HTTP_BROWSER_HEADERS)
-    with urllib_request.urlopen(request_obj, timeout=8) as response:
-        return response.read().decode('utf-8', errors='ignore')
+    return fetch_url_bytes(request_obj).decode('utf-8', errors='ignore')
 
 
 def infer_quote_currency_from_ticker(ticker):
@@ -866,7 +1004,7 @@ def fetch_stooq_price(identifier):
 
     for symbol in candidates:
         try:
-            url = STOOQ_QUOTE_URL.format(symbol=symbol.lower())
+            url = STOOQ_QUOTE_URL.format(symbol=quote_plus(symbol.lower()))
             csv_text = fetch_text_with_headers(url)
             rows = list(csv.DictReader(io.StringIO(csv_text)))
             if not rows:
@@ -1110,12 +1248,42 @@ def stable_transaction_id(account_name, account_currency, date, amount, descript
     return f'auto_{digest}'
 
 
+# Text a spreadsheet would run as a formula. Payees and descriptions come from
+# third parties (anyone can send a transfer), and a formula such as
+# =HYPERLINK/WEBSERVICE can send other cells to an outside server.
+SPREADSHEET_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def spreadsheet_formula_like(value):
+    # Leading apostrophes are looked through, so text that really starts with
+    # one is escaped too and the round trip is exact ('=x -> ''=x -> '=x).
+    return value.lstrip("'").startswith(SPREADSHEET_FORMULA_PREFIXES)
+
+
+def spreadsheet_safe(value):
+    """Prefix formula-like text with ' in CSV exports; numbers are left as they are."""
+    if not isinstance(value, str) or not spreadsheet_formula_like(value):
+        return value
+    try:
+        Decimal(value)
+        return value
+    except InvalidOperation:
+        return "'" + value
+
+
+def spreadsheet_unescape(value):
+    """Undo spreadsheet_safe when this app's own export is imported again."""
+    if value.startswith("'") and spreadsheet_formula_like(value[1:]):
+        return value[1:]
+    return value
+
+
 def rows_to_csv_bytes(headers, rows):
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(headers)
     for row in rows:
-        writer.writerow([row.get(header, '') for header in headers])
+        writer.writerow([spreadsheet_safe(row.get(header, '')) for header in headers])
     return output.getvalue().encode('utf-8')
 
 
@@ -1126,15 +1294,20 @@ def csv_text_to_dict_rows(csv_text):
     reader = csv.DictReader(io.StringIO(csv_text), delimiter=delimiter)
     rows = []
     for row in reader:
-        normalized = {str(k or '').strip().upper(): (v or '').strip() for k, v in row.items()}
+        normalized = {
+            str(k or '').strip().upper(): spreadsheet_unescape((v or '').strip()) for k, v in row.items()
+        }
         if any(value for value in normalized.values()):
             rows.append(normalized)
     return rows
 
 
+ACCOUNT_EXPORT_HEADERS = ['ACCOUNT_NAME', 'ACCOUNT_TYPE', 'CURRENCY', 'OPENING_BALANCE', 'CURRENT_BALANCE', 'CREATED_AT']
+
+
 def fetch_accounts_export_rows(db, user_id):
     accounts = db.execute(
-        '''SELECT id, name, account_type, currency, created_at
+        '''SELECT id, name, account_type, currency, opening_balance, created_at
            FROM accounts WHERE user_id = ? ORDER BY name''',
         (user_id,),
     ).fetchall()
@@ -1145,6 +1318,7 @@ def fetch_accounts_export_rows(db, user_id):
             'ACCOUNT_NAME': account['name'],
             'ACCOUNT_TYPE': account['account_type'],
             'CURRENCY': normalize_currency(account['currency']),
+            'OPENING_BALANCE': f"{float(account['opening_balance'] or 0):.2f}",
             'CURRENT_BALANCE': f"{float(current_balance):.2f}",
             'CREATED_AT': account['created_at'] or '',
         })
@@ -1229,10 +1403,7 @@ def fetch_transactions_export_rows(db, user_id, filters=None):
     records = db.execute(query, params).fetchall()
     rows = []
     for row in records:
-        sign = -1 if row['transaction_type'] == 'expense' else 1
-        amount_value = float(row['amount']) * sign
-        if row['transaction_type'] == 'transfer':
-            amount_value = float(row['amount'])
+        amount_value = signed_transaction_amount(row)
 
         rows.append({
             'ID_TRANSACTION': row['id_transaction'] or '',
@@ -1283,6 +1454,15 @@ def upsert_accounts_from_rows(db, user_id, account_rows):
             )
             cache[key] = db.execute('SELECT last_insert_rowid()').fetchone()[0]
             created += 1
+        # Older backups have no OPENING_BALANCE column: leave the account's as it is.
+        try:
+            opening_balance = parse_amount_string(row.get('OPENING_BALANCE'))
+        except ValueError:
+            continue
+        db.execute(
+            'UPDATE accounts SET opening_balance = ? WHERE id = ? AND user_id = ?',
+            (opening_balance, cache[key], user_id),
+        )
 
     return cache, created
 
@@ -1457,10 +1637,6 @@ def upsert_transactions_from_rows(db, user_id, transaction_rows, account_cache, 
             if transaction_type not in ('income', 'expense', 'transfer'):
                 transaction_type = 'income' if amount_value >= 0 else 'expense'
 
-            normalized_amount = abs(amount_value)
-            if transaction_type == 'transfer':
-                normalized_amount = abs(amount_value)
-
             description = (row.get('DESCRIPTION') or '').strip()
             payee = (row.get('PAYEE') or '').strip()
             category_name = (row.get('CATEGORY') or '').strip()
@@ -1470,7 +1646,7 @@ def upsert_transactions_from_rows(db, user_id, transaction_rows, account_cache, 
             id_transaction = (row.get('ID_TRANSACTION') or '').strip()
             if not id_transaction:
                 id_transaction = stable_transaction_id(
-                    account_name, account_currency, date_value, normalized_amount, description, payee
+                    account_name, account_currency, date_value, abs(amount_value), description, payee
                 )
 
             outcome = upsert_transaction_by_external_id(
@@ -1479,7 +1655,7 @@ def upsert_transactions_from_rows(db, user_id, transaction_rows, account_cache, 
                     'account_id': account_id,
                     'category_id': category_id,
                     'transaction_type': transaction_type,
-                    'amount': normalized_amount,
+                    'amount': amount_value,
                     'description': description,
                     'payee': payee,
                     'date': date_value,
@@ -1567,6 +1743,7 @@ def options():
         base_currency=base_currency,
         rates=rate_rows,
         currencies=sorted(SUPPORTED_CURRENCIES),
+        password_min_length=PASSWORD_MIN_LENGTH,
     )
 
 
@@ -1711,12 +1888,15 @@ def upsert_transaction_by_external_id(db, user_id, values, match_ids, account_sc
     """Insert a transaction, or refresh the existing one carrying the same external id.
 
     `values` holds account_id, category_id, transaction_type, amount, description,
-    payee, date and id_transaction. `match_ids` are tried in order (e.g. the id and a
-    legacy id); `account_scope` limits the lookup to one account (None = user-wide).
+    payee, date and id_transaction; amount is the signed bank amount (- = money out).
+    It is stored signed for transfers and as a magnitude for income/expense.
+    `match_ids` are tried in order (e.g. the id and a legacy id); `account_scope`
+    limits the lookup to one account (None = user-wide).
     On update the bank data (account, amount, date, text) is refreshed, but a
     category or transaction type already on the row is kept, so re-importing never
     undoes manual categorization or a row you marked as a transfer.
     Returns 'inserted', 'updated' or 'migrated' (matched through a fallback id)."""
+    signed_amount = float(values['amount'])
     existing = []
     matched_index = 0
     for matched_index, external_id in enumerate(i for i in match_ids if i):
@@ -1737,18 +1917,21 @@ def upsert_transaction_by_external_id(db, user_id, values, match_ids, account_sc
             '''INSERT INTO transactions
                (user_id, account_id, category_id, transaction_type, amount, description, payee, date, id_transaction)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-            (user_id, values['account_id'], values['category_id'], values['transaction_type'], values['amount'],
+            (user_id, values['account_id'], values['category_id'], values['transaction_type'],
+             signed_amount if values['transaction_type'] == 'transfer' else abs(signed_amount),
              values['description'], values['payee'], values['date'], values['id_transaction']),
         )
         return 'inserted'
 
     keep_id = existing[0]['id']
+    # The kept transaction type decides how the amount is stored.
     db.execute(
         '''UPDATE transactions
-           SET account_id = ?, category_id = COALESCE(category_id, ?), amount = ?,
+           SET account_id = ?, category_id = COALESCE(category_id, ?),
+               amount = CASE WHEN transaction_type = 'transfer' THEN ? ELSE ? END,
                description = ?, payee = ?, date = ?, id_transaction = ?
            WHERE id = ? AND user_id = ?''',
-        (values['account_id'], values['category_id'], values['amount'],
+        (values['account_id'], values['category_id'], signed_amount, abs(signed_amount),
          values['description'], values['payee'], values['date'], values['id_transaction'], keep_id, user_id),
     )
     # Clean up any older duplicates for the same id.
@@ -1775,13 +1958,24 @@ def is_transfer_like_category(category_text):
     return any(token in normalized for token in transfer_tokens)
 
 
+def signed_transaction_amount(transaction):
+    """Effect of a transaction on its account's balance: income +, expense -, and
+    transfers carry their own sign (+ into the account, - out of it)."""
+    amount = float(transaction['amount'] or 0)
+    return -amount if transaction['transaction_type'] == 'expense' else amount
+
+
+app.jinja_env.globals['signed_amount'] = signed_transaction_amount
+
+
 def get_accounts_with_balances(db, user_id):
-    """Accounts with calculated_balance = income - expense of their transactions."""
+    """Accounts with calculated_balance = opening balance + income - expense
+    + (signed) transfers of their transactions."""
     return db.execute('''
         SELECT a.*,
-            COALESCE(SUM(CASE WHEN t.transaction_type = 'income' THEN t.amount
-                              WHEN t.transaction_type = 'expense' THEN -t.amount
-                              ELSE 0 END), 0) as calculated_balance
+            COALESCE(a.opening_balance, 0)
+            + COALESCE(SUM(CASE WHEN t.transaction_type = 'expense' THEN -t.amount
+                                ELSE t.amount END), 0) as calculated_balance
         FROM accounts a
         LEFT JOIN transactions t ON t.account_id = a.id AND t.user_id = a.user_id
         WHERE a.user_id = ?
@@ -1830,14 +2024,14 @@ def expense_totals_by_category(db, user_id, base_currency, month):
 
 
 def get_account_current_balance(db, user_id, account_id):
-    """Compute current balance from account transactions."""
+    """Opening balance plus the signed amounts of the account's transactions."""
     row = db.execute('''
-        SELECT COALESCE(SUM(CASE WHEN transaction_type = 'income' THEN amount
-                                 WHEN transaction_type = 'expense' THEN -amount
-                                 ELSE 0 END), 0) AS current_balance
+        SELECT COALESCE((SELECT opening_balance FROM accounts WHERE id = ? AND user_id = ?), 0)
+             + COALESCE(SUM(CASE WHEN transaction_type = 'expense' THEN -amount
+                                 ELSE amount END), 0) AS current_balance
         FROM transactions
         WHERE user_id = ? AND account_id = ?
-    ''', (user_id, account_id)).fetchone()
+    ''', (account_id, user_id, user_id, account_id)).fetchone()
     return float(row['current_balance']) if row else 0.0
 
 
@@ -1864,7 +2058,8 @@ def form_amount(field, label, default=None):
 @app.errorhandler(FormInputError)
 def handle_form_input_error(error):
     flash(str(error), 'danger')
-    return redirect(request.url)
+    # Relative: behind a TLS proxy request.url is http://..., which form-action 'self' blocks.
+    return redirect(request.full_path.rstrip('?'))
 
 
 def parse_decimal_field(raw_value, field_name, quantize_to=None):
@@ -2161,61 +2356,69 @@ def build_investment_dashboard_data(db, user_id, base_currency):
     }
 
 
-def get_account_opening_date(account):
-    """Use account creation date for balance adjustment entries."""
-    created_at = (account['created_at'] or '').strip()
-    if not created_at:
-        return datetime.now().date().isoformat()
-
-    # SQLite timestamps are usually YYYY-MM-DD HH:MM:SS.
-    date_part = created_at.split(' ')[0]
-    try:
-        return datetime.strptime(date_part, '%Y-%m-%d').date().isoformat()
-    except ValueError:
-        return datetime.now().date().isoformat()
-
-
-def apply_target_balance_adjustment(db, user_id, account, target_balance, current_balance):
-    """Insert one synthetic transaction to bridge current and target balance."""
-    rounded_target = round(float(target_balance), 2)
-    rounded_current = round(float(current_balance), 2)
-    delta = round(rounded_target - rounded_current, 2)
-
-    if delta == 0:
-        return 0.0
-
-    transaction_type = 'income' if delta > 0 else 'expense'
-    db.execute(
-        '''INSERT INTO transactions (user_id, account_id, transaction_type, amount, description, payee, date)
-           VALUES (?, ?, ?, ?, ?, ?, ?)''',
-        (
-            user_id,
-            account['id'],
-            transaction_type,
-            abs(delta),
-            'Balance Adjustment',
-            'System Adjustment',
-            get_account_opening_date(account),
-        )
-    )
-    return delta
-
-
 # User class for Flask-Login
 class User(UserMixin):
-    def __init__(self, id, username, email):
+    def __init__(self, id, username, email, session_token=None):
         self.id = id
         self.username = username
         self.email = email
+        self.session_token = session_token
+
+    def get_id(self):
+        # "<id>:<token>": load_user rejects the cookie once the token is rotated.
+        return f'{self.id}:{self.session_token}'
+
+
+def user_from_row(row):
+    return User(row['id'], row['username'], row['email'], row['session_token'])
+
+
+def rotate_session_token(db, user_id):
+    token = secrets.token_hex(16)
+    db.execute('UPDATE users SET session_token = ? WHERE id = ?', (token, user_id))
+    db.commit()
+    return token
 
 
 @login_manager.user_loader
 def load_user(user_id):
-    db = get_db()
-    user = db.execute('SELECT * FROM users WHERE id = ?', (user_id,)).fetchone()
-    if user:
-        return User(user['id'], user['username'], user['email'])
+    raw_id, _, token = str(user_id).partition(':')
+    if not raw_id.isdigit() or not token:
+        return None
+    user = get_db().execute('SELECT * FROM users WHERE id = ?', (int(raw_id),)).fetchone()
+    if user and user['session_token'] and hmac.compare_digest(user['session_token'].encode(), token.encode()):
+        return user_from_row(user)
     return None
+
+
+# Failed logins per client address: after LOGIN_MAX_FAILURES within the window,
+# further attempts are refused until it passes (local brute force).
+LOGIN_MAX_FAILURES = 5
+LOGIN_FAILURE_WINDOW_SECONDS = 15 * 60
+LOGIN_FAILURES = {}
+LOGIN_FAILURES_LOCK = threading.Lock()
+PASSWORD_MIN_LENGTH = 8
+# Checked when the username doesn't exist, so both cases take the same time.
+DUMMY_PASSWORD_HASH = hash_password(secrets.token_hex(16))
+
+
+def reserve_login_attempt(key):
+    """Count this attempt up front (parallel guesses can't slip past the limit).
+    Returns False when the limit is reached."""
+    cutoff = time.monotonic() - LOGIN_FAILURE_WINDOW_SECONDS
+    with LOGIN_FAILURES_LOCK:
+        attempts = [stamp for stamp in LOGIN_FAILURES.get(key, []) if stamp > cutoff]
+        if len(attempts) >= LOGIN_MAX_FAILURES:
+            LOGIN_FAILURES[key] = attempts
+            return False
+        attempts.append(time.monotonic())
+        LOGIN_FAILURES[key] = attempts
+        return True
+
+
+def clear_login_attempts(key):
+    with LOGIN_FAILURES_LOCK:
+        LOGIN_FAILURES.pop(key, None)
 
 
 # Authentication routes
@@ -2263,28 +2466,46 @@ def register():
             error = 'Password is required.'
         elif password != confirm_password:
             error = 'Passwords do not match.'
-        elif len(password) < 6:
-            error = 'Password must be at least 6 characters.'
-        elif db.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchone():
-            error = 'Username already exists.'
-        elif db.execute('SELECT id FROM users WHERE email = ?', (email,)).fetchone():
-            error = 'Email already registered.'
+        elif len(password) < PASSWORD_MIN_LENGTH:
+            error = f'Password must be at least {PASSWORD_MIN_LENGTH} characters.'
 
         if error is None:
             password_hash = hash_password(password)
-            cursor = db.execute(
-                'INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)',
-                (username, email, password_hash)
-            )
-            db.commit()
-            user_id = cursor.lastrowid
-            create_default_categories(user_id)
-            flash('Registration successful! Please log in.', 'success')
-            return redirect(url_for('login'))
+            # Write lock before re-checking, so two concurrent sign-ups can't
+            # both pass the "no user yet" check.
+            if db.in_transaction:
+                db.commit()
+            db.execute('BEGIN IMMEDIATE')
+            if not registration_open():
+                error = 'Registration is currently disabled.'
+            elif db.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchone():
+                error = 'Username already exists.'
+            elif db.execute('SELECT id FROM users WHERE email = ?', (email,)).fetchone():
+                error = 'Email already registered.'
+            if error is not None:
+                db.rollback()
+            else:
+                cursor = db.execute(
+                    'INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)',
+                    (username, email, password_hash)
+                )
+                db.commit()
+                user_id = cursor.lastrowid
+                create_default_categories(user_id)
+                flash('Registration successful! Please log in.', 'success')
+                return redirect(url_for('login'))
 
         flash(error, 'danger')
 
-    return render_template('register.html')
+    return render_template('register.html', password_min_length=PASSWORD_MIN_LENGTH)
+
+
+def complete_login(db, user):
+    """Start a fresh session (no fixation) with the user's current token."""
+    token = user['session_token'] or rotate_session_token(db, user['id'])
+    session.clear()
+    session.permanent = True
+    login_user(User(user['id'], user['username'], user['email'], token))
 
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -2295,13 +2516,19 @@ def login():
     if request.method == 'POST':
         username = request.form['username'].strip()
         password = request.form['password']
+        # Per username too, so guesses at made-up names don't lock the owner out.
+        throttle_key = ('login', request.remote_addr or 'unknown', username.lower())
+        if not reserve_login_attempt(throttle_key):
+            flash('Too many failed logins. Wait 15 minutes and try again.', 'danger')
+            return render_template('login.html'), 429
 
         db = get_db()
         user = db.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
+        valid = check_password_hash(user['password_hash'] if user else DUMMY_PASSWORD_HASH, password)
 
-        if user and check_password_hash(user['password_hash'], password):
-            user_obj = User(user['id'], user['username'], user['email'])
-            login_user(user_obj)
+        if user and valid:
+            clear_login_attempts(throttle_key)
+            complete_login(db, user)
             next_page = safe_next_url(request.args.get('next'))
             return redirect(next_page or url_for('dashboard'))
 
@@ -2313,9 +2540,38 @@ def login():
 @app.route('/logout', methods=['POST'])
 @login_required
 def logout():
+    # Rotating the token also kills any copy of this cookie (other browsers, stolen).
+    rotate_session_token(get_db(), current_user.id)
     logout_user()
+    session.clear()
     flash('You have been logged out.', 'info')
     return redirect(url_for('login'))
+
+
+@app.route('/options/password', methods=['POST'])
+@login_required
+def change_password():
+    db = get_db()
+    user = db.execute('SELECT * FROM users WHERE id = ?', (current_user.id,)).fetchone()
+    current_password = request.form.get('current_password', '')
+    new_password = request.form.get('new_password', '')
+    throttle_key = ('password', user['id'])
+    if not reserve_login_attempt(throttle_key):
+        flash('Too many wrong passwords. Wait 15 minutes and try again.', 'danger')
+    elif not check_password_hash(user['password_hash'], current_password):
+        flash('Current password is incorrect.', 'danger')
+    elif len(new_password) < PASSWORD_MIN_LENGTH:
+        flash(f'The new password must be at least {PASSWORD_MIN_LENGTH} characters.', 'danger')
+    elif new_password != request.form.get('confirm_password', ''):
+        flash('The new passwords do not match.', 'danger')
+    else:
+        clear_login_attempts(throttle_key)
+        db.execute('UPDATE users SET password_hash = ? WHERE id = ?', (hash_password(new_password), user['id']))
+        rotate_session_token(db, user['id'])
+        # Other sessions are now invalid; keep this one by logging in again.
+        complete_login(db, db.execute('SELECT * FROM users WHERE id = ?', (user['id'],)).fetchone())
+        flash('Password changed. Every other session was signed out.', 'success')
+    return redirect(url_for('options'))
 
 
 # Main routes
@@ -2328,8 +2584,8 @@ def index():
 
 @app.route('/health')
 def health_check():
-    """Health check endpoint for Docker/load balancer."""
-    return jsonify({'status': 'healthy', 'timestamp': datetime.now().isoformat()})
+    """Health check endpoint for Docker/load balancer (public: reveals nothing else)."""
+    return jsonify({'status': 'healthy'})
 
 
 @app.route('/dashboard')
@@ -2401,21 +2657,11 @@ def add_account():
             return render_template('account_form.html', account=None)
 
         db = get_db()
-        cursor = db.execute(
-            'INSERT INTO accounts (user_id, name, account_type, balance, currency) VALUES (?, ?, ?, ?, ?)',
+        # The opening balance is part of the account, not an income/expense row.
+        db.execute(
+            'INSERT INTO accounts (user_id, name, account_type, opening_balance, currency) VALUES (?, ?, ?, ?, ?)',
             (current_user.id, name, account_type, initial_balance, currency)
         )
-        account_id = cursor.lastrowid
-
-        # Add initial balance as a transaction if non-zero
-        if initial_balance != 0:
-            trans_type = 'income' if initial_balance > 0 else 'expense'
-            db.execute(
-                '''INSERT INTO transactions (user_id, account_id, transaction_type, amount, description, date)
-                   VALUES (?, ?, ?, ?, ?, ?)''',
-                (current_user.id, account_id, trans_type, abs(initial_balance), 'Opening Balance', datetime.now().date().isoformat())
-            )
-
         db.commit()
         flash('Account created successfully!', 'success')
         return redirect(url_for('accounts'))
@@ -2440,45 +2686,25 @@ def edit_account(account_id):
         name = request.form['name'].strip()
         account_type = request.form['account_type']
         currency = normalize_currency(request.form.get('currency') or get_user_base_currency(current_user.id))
-        change_current_balance = request.form.get('change_current_balance') == 'on'
-        target_balance_raw = request.form.get('target_current_balance', '').strip()
+        opening_balance = form_amount('opening_balance', 'Opening balance', default=0.0)
+        if request.form.get('change_current_balance') == 'on':
+            # Reach the balance the bank shows by moving the opening balance; the
+            # transactions (and so the reports) stay untouched.
+            target_balance = form_amount('target_current_balance', 'Target current balance')
+            transactions_total = current_balance - float(account['opening_balance'] or 0)
+            opening_balance = target_balance - transactions_total
 
         if not name:
             flash('Account name is required.', 'danger')
             return render_template('account_form.html', account=account, current_balance=current_balance)
 
-        adjustment_delta = 0.0
-        if change_current_balance:
-            if not target_balance_raw:
-                flash('Target current balance is required when balance change is enabled.', 'danger')
-                return render_template('account_form.html', account=account, current_balance=current_balance)
-            try:
-                target_balance = round(float(target_balance_raw), 2)
-            except ValueError:
-                flash('Target current balance must be a valid number.', 'danger')
-                return render_template('account_form.html', account=account, current_balance=current_balance)
-
         db.execute(
-            'UPDATE accounts SET name = ?, account_type = ?, currency = ? WHERE id = ? AND user_id = ?',
-            (name, account_type, currency, account_id, current_user.id)
+            '''UPDATE accounts SET name = ?, account_type = ?, currency = ?, opening_balance = ?
+               WHERE id = ? AND user_id = ?''',
+            (name, account_type, currency, round(opening_balance, 2), account_id, current_user.id)
         )
-
-        if change_current_balance:
-            adjustment_delta = apply_target_balance_adjustment(
-                db,
-                current_user.id,
-                account,
-                target_balance,
-                current_balance,
-            )
-
         db.commit()
-
-        if change_current_balance and adjustment_delta != 0:
-            flash(f'Account updated and balance adjusted by {adjustment_delta:.2f}.', 'success')
-        else:
-            flash('Account updated successfully!', 'success')
-
+        flash('Account updated successfully!', 'success')
         return redirect(url_for('accounts'))
 
     return render_template('account_form.html', account=account, current_balance=current_balance)
@@ -3546,6 +3772,52 @@ def transactions():
                          })
 
 
+def get_transfer_peer(db, user_id, transaction):
+    """The other leg of a transfer between two own accounts, or None."""
+    if not transaction['transfer_peer_id']:
+        return None
+    return db.execute(
+        """SELECT t.*, a.name AS account_name, a.currency AS account_currency
+           FROM transactions t JOIN accounts a ON a.id = t.account_id
+           WHERE t.id = ? AND t.user_id = ? AND t.transaction_type = 'transfer'""",
+        (transaction['transfer_peer_id'], user_id),
+    ).fetchone()
+
+
+def insert_transfer(db, user_id, from_account, to_account, amount, to_amount, fields):
+    """Move `amount` out of from_account and `to_amount` (in to_account's currency)
+    into to_account: two transfer legs that point at each other. to_account None =
+    money leaving for an account this app doesn't track (one outgoing leg)."""
+    def insert_leg(account_id, signed_amount):
+        return db.execute(
+            '''INSERT INTO transactions
+               (user_id, account_id, category_id, transaction_type, amount, description, payee, date)
+               VALUES (?, ?, ?, 'transfer', ?, ?, ?, ?)''',
+            (user_id, account_id, fields['category_id'], signed_amount,
+             fields['description'], fields['payee'], fields['date']),
+        ).lastrowid
+
+    out_id = insert_leg(from_account['id'], -amount)
+    if to_account is None:
+        return
+    in_id = insert_leg(to_account['id'], to_amount)
+    db.execute('UPDATE transactions SET transfer_peer_id = ? WHERE id = ?', (in_id, out_id))
+    db.execute('UPDATE transactions SET transfer_peer_id = ? WHERE id = ?', (out_id, in_id))
+
+
+def render_transaction_form(db, transaction=None, peer=None):
+    accounts = db.execute('SELECT * FROM accounts WHERE user_id = ? ORDER BY name',
+                         (current_user.id,)).fetchall()
+    categories = db.execute('SELECT * FROM categories WHERE user_id = ? ORDER BY category_type, name',
+                           (current_user.id,)).fetchall()
+    return render_template('transaction_form.html',
+                         transaction=transaction,
+                         peer=peer,
+                         accounts=accounts,
+                         categories=categories,
+                         today=datetime.now().strftime('%Y-%m-%d'))
+
+
 @app.route('/transactions/add', methods=['GET', 'POST'])
 @login_required
 def add_transaction():
@@ -3555,30 +3827,44 @@ def add_transaction():
         account_id = request.form['account_id']
         category_id = request.form.get('category_id') or None
         trans_type = request.form['transaction_type']
-        amount = form_amount('amount', 'Amount')
+        amount = abs(form_amount('amount', 'Amount'))
         description = request.form.get('description', '').strip()
         payee = request.form.get('payee', '').strip()
         date = request.form['date']
 
-        db.execute(
-            '''INSERT INTO transactions (user_id, account_id, category_id, transaction_type, amount, description, payee, date)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-            (current_user.id, account_id, category_id, trans_type, amount, description, payee, date)
-        )
+        if trans_type == 'transfer':
+            from_account = db.execute('SELECT * FROM accounts WHERE id = ? AND user_id = ?',
+                                      (account_id, current_user.id)).fetchone()
+            to_account = None
+            if request.form.get('to_account_id'):
+                to_account = db.execute('SELECT * FROM accounts WHERE id = ? AND user_id = ?',
+                                        (request.form['to_account_id'], current_user.id)).fetchone()
+                if not to_account or (from_account and to_account['id'] == from_account['id']):
+                    flash('Choose a different destination account.', 'danger')
+                    return redirect(url_for('add_transaction'))
+            if not from_account:
+                flash('Account not found.', 'danger')
+                return redirect(url_for('add_transaction'))
+            to_amount = amount
+            if to_account and normalize_currency(to_account['currency']) != normalize_currency(from_account['currency']):
+                # Blank = convert at the stored exchange rate.
+                to_amount = abs(form_amount('to_amount', 'Amount received', default=0.0)) or round(
+                    convert_amount(db, amount, from_account['currency'], to_account['currency']), 2
+                )
+            insert_transfer(db, current_user.id, from_account, to_account, amount, to_amount, {
+                'category_id': category_id, 'description': description, 'payee': payee, 'date': date,
+            })
+        else:
+            db.execute(
+                '''INSERT INTO transactions (user_id, account_id, category_id, transaction_type, amount, description, payee, date)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (current_user.id, account_id, category_id, trans_type, amount, description, payee, date)
+            )
         db.commit()
         flash('Transaction added successfully!', 'success')
         return redirect(url_for('transactions'))
 
-    accounts = db.execute('SELECT * FROM accounts WHERE user_id = ? ORDER BY name',
-                         (current_user.id,)).fetchall()
-    categories = db.execute('SELECT * FROM categories WHERE user_id = ? ORDER BY category_type, name',
-                           (current_user.id,)).fetchall()
-
-    return render_template('transaction_form.html',
-                         transaction=None,
-                         accounts=accounts,
-                         categories=categories,
-                         today=datetime.now().strftime('%Y-%m-%d'))
+    return render_transaction_form(db)
 
 
 @app.route('/transactions/<int:transaction_id>/edit', methods=['GET', 'POST'])
@@ -3592,43 +3878,65 @@ def edit_transaction(transaction_id):
         flash('Transaction not found.', 'danger')
         return redirect(url_for('transactions'))
 
+    peer = get_transfer_peer(db, current_user.id, transaction) if transaction['transaction_type'] == 'transfer' else None
+
     if request.method == 'POST':
         account_id = request.form['account_id']
         category_id = request.form.get('category_id') or None
         trans_type = request.form['transaction_type']
-        amount = form_amount('amount', 'Amount')
+        amount = abs(form_amount('amount', 'Amount'))
         description = request.form.get('description', '').strip()
         payee = request.form.get('payee', '').strip()
         date = request.form['date']
 
+        stored_amount = amount
+        if trans_type == 'transfer' and peer:
+            # A linked leg keeps its direction; the other leg follows the edit.
+            stored_amount = -amount if transaction['amount'] < 0 else amount
+            account = db.execute('SELECT currency FROM accounts WHERE id = ? AND user_id = ?',
+                                 (account_id, current_user.id)).fetchone()
+            if account and normalize_currency(account['currency']) == normalize_currency(peer['account_currency']):
+                peer_amount = -stored_amount
+            else:
+                # Different currencies: scale the other leg by the same factor.
+                old_amount = abs(transaction['amount'])
+                peer_amount = peer['amount'] * (amount / old_amount if old_amount else 1)
+            db.execute(
+                '''UPDATE transactions SET category_id = ?, amount = ?, description = ?, payee = ?, date = ?
+                   WHERE id = ? AND user_id = ?''',
+                (category_id, round(peer_amount, 2), description, payee, date, peer['id'], current_user.id)
+            )
+        elif trans_type == 'transfer':
+            stored_amount = amount if request.form.get('transfer_direction') == 'in' else -amount
+        elif peer:
+            # No longer a transfer: the other leg stays as a one-sided transfer.
+            db.execute('UPDATE transactions SET transfer_peer_id = NULL WHERE id IN (?, ?) AND user_id = ?',
+                       (transaction_id, peer['id'], current_user.id))
+
         db.execute(
             '''UPDATE transactions SET account_id = ?, category_id = ?, transaction_type = ?,
                amount = ?, description = ?, payee = ?, date = ? WHERE id = ? AND user_id = ?''',
-            (account_id, category_id, trans_type, amount, description, payee, date, transaction_id, current_user.id)
+            (account_id, category_id, trans_type, stored_amount, description, payee, date, transaction_id, current_user.id)
         )
         db.commit()
         flash('Transaction updated successfully!', 'success')
         return redirect(url_for('transactions'))
 
-    accounts = db.execute('SELECT * FROM accounts WHERE user_id = ? ORDER BY name',
-                         (current_user.id,)).fetchall()
-    categories = db.execute('SELECT * FROM categories WHERE user_id = ? ORDER BY category_type, name',
-                           (current_user.id,)).fetchall()
-
-    return render_template('transaction_form.html',
-                         transaction=transaction,
-                         accounts=accounts,
-                         categories=categories,
-                         today=datetime.now().strftime('%Y-%m-%d'))
+    return render_transaction_form(db, transaction, peer)
 
 
 @app.route('/transactions/<int:transaction_id>/delete', methods=['POST'])
 @login_required
 def delete_transaction(transaction_id):
     db = get_db()
-    db.execute('DELETE FROM transactions WHERE id = ? AND user_id = ?',
-               (transaction_id, current_user.id))
-    db.commit()
+    transaction = db.execute('SELECT * FROM transactions WHERE id = ? AND user_id = ?',
+                             (transaction_id, current_user.id)).fetchone()
+    if transaction:
+        # Both legs of a transfer between own accounts go together.
+        peer = get_transfer_peer(db, current_user.id, transaction)
+        db.execute('DELETE FROM transactions WHERE id IN (?, ?) AND user_id = ?',
+                   (transaction_id, peer['id'] if peer else transaction_id, current_user.id))
+        db.commit()
     flash('Transaction deleted.', 'info')
     return redirect(url_for('transactions'))
 
@@ -3732,7 +4040,8 @@ def parse_revolut_csv(csv_text):
 
 
 def parse_trade_republic_csv(csv_text):
-    """Parse a Trade Republic export into cash rows plus investment buy rows."""
+    """Parse a Trade Republic export into cash rows plus investment rows
+    (buys, sells, dividends, interest and Saveback rewards)."""
     reader = csv.DictReader(io.StringIO(csv_text))
     rows = []
     investment_rows = []
@@ -3752,8 +4061,8 @@ def parse_trade_republic_csv(csv_text):
             continue
 
         row_type = (row.get('type') or '').strip().upper()
-        if row_type in TRADE_REPUBLIC_BUY_TYPES:
-            # Cash leg of a security purchase: typed transfer so it stays out of
+        if row_type in TRADE_REPUBLIC_TRADE_TYPES:
+            # Cash leg of a security trade: typed transfer so it stays out of
             # income/expense reports (the holding tracks the value instead).
             transaction_type = 'transfer'
         elif row_type in TRADE_REPUBLIC_INCOME_TYPES:
@@ -3774,27 +4083,42 @@ def parse_trade_republic_csv(csv_text):
             'payee': (row.get('counterparty_name') or '').strip() or (row.get('name') or '').strip(),
         })
 
-        # Only settled BUY rows (shares + price) become investment operations.
-        # PRIVATE_MARKET_BUY rows are cash pre-payments that are settled later by
-        # a BUY row for the same ISIN — creating units from them would double-count.
-        if (
-            row_type == 'BUY'
-            and (row.get('symbol') or '').strip()
-            and (row.get('shares') or '').strip()
-            and (row.get('price') or '').strip()
-        ):
-            investment_rows.append({
-                'id_transaction': id_transaction,
-                'date': date,
-                'operation': row_type,
-                'asset_class': (row.get('asset_class') or '').strip().upper(),
-                'name': (row.get('name') or '').strip(),
-                'symbol': normalize_isin(row.get('symbol')),
-                'shares': (row.get('shares') or '').strip(),
-                'price': (row.get('price') or '').strip(),
-                'amount': abs(amount),
-                'currency': normalize_currency(row.get('currency')),
-            })
+        # Income amounts are gross: book the tax TR withholds as its own expense,
+        # so the cash balance matches what actually arrived.
+        if row_type == 'DIVIDEND' or row_type in TRADE_REPUBLIC_RETURN_TYPES:
+            withheld = tr_decimal_magnitude(row.get('tax')).quantize(Decimal('0.01'))
+            if withheld > 0:
+                rows.append({
+                    **rows[-1],
+                    'id_transaction': f'{id_transaction}_tax',
+                    'amount': -withheld,
+                    'transaction_type': 'expense',
+                    'category_text': 'Taxes',
+                    'description': f"Withholding tax: {rows[-1]['description'] or row_type}",
+                })
+
+        symbol = normalize_isin(row.get('symbol'))
+        investment_row = {
+            'id_transaction': id_transaction,
+            'date': date,
+            'operation': row_type,
+            'asset_class': (row.get('asset_class') or '').strip().upper(),
+            'name': (row.get('name') or '').strip(),
+            'symbol': symbol,
+            'shares': (row.get('shares') or '').strip(),
+            'price': (row.get('price') or '').strip(),
+            'amount': abs(amount),
+            'fee': (row.get('fee') or '').strip(),
+            'tax': (row.get('tax') or '').strip(),
+            'currency': normalize_currency(row.get('currency')),
+        }
+        # Only settled trades (shares + price) move units. PRIVATE_MARKET_BUY rows
+        # are cash pre-payments that are settled later by a BUY row for the same
+        # ISIN — creating units from them would double-count.
+        if row_type in ('BUY', 'SELL') and symbol and investment_row['shares'] and investment_row['price']:
+            investment_rows.append(investment_row)
+        elif row_type == 'DIVIDEND' or row_type in TRADE_REPUBLIC_RETURN_TYPES:
+            investment_rows.append(investment_row)
 
     return {'rows': rows, 'investment_rows': investment_rows, 'skipped': dict(skipped)}
 
@@ -4724,7 +5048,7 @@ def build_bank_import_plan(db, user_id, source, settings):
             'existing_count': len(investment_rows) - len(new_rows),
             'new_holdings': sorted({
                 f"{row['name'] or row['symbol']} ({row['symbol']})"
-                for row in new_rows if row['symbol'] not in existing_isins
+                for row in new_rows if row['operation'] == 'BUY' and row['symbol'] not in existing_isins
             }),
         }
 
@@ -4784,7 +5108,7 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
                     'account_id': row['account_id'],
                     'category_id': matched_category_id,
                     'transaction_type': transaction_type,
-                    'amount': float(abs(row['amount'])),
+                    'amount': float(row['amount']),
                     'description': row['description'],
                     'payee': row['payee'],
                     'date': row['date'],
@@ -4801,11 +5125,52 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
     return counts['inserted'], counts['updated'], counts['migrated'], errors
 
 
+def tr_decimal_magnitude(text):
+    """Absolute value of a Trade Republic fee/tax cell (the export signs them negative)."""
+    try:
+        return abs(Decimal((text or '').strip() or '0')).quantize(DECIMAL_MONEY_PLACES)
+    except InvalidOperation:
+        return Decimal('0')
+
+
+def get_tr_holding(db, user_id, investment_account_id, row, create):
+    """(holding, created) for a Trade Republic row: the holding with its ISIN, or
+    the account's 'Cash' holding for interest/Saveback. Created only if `create`."""
+    if row['operation'] in TRADE_REPUBLIC_RETURN_TYPES:
+        holding = db.execute(
+            """SELECT * FROM investment_holdings
+               WHERE user_id = ? AND account_id = ? AND asset_class = 'Cash' AND asset_name = ?""",
+            (user_id, investment_account_id, TRADE_REPUBLIC_RETURNS_HOLDING),
+        ).fetchone()
+        name, isin, asset_class = TRADE_REPUBLIC_RETURNS_HOLDING, '', 'Cash'
+    else:
+        holding = db.execute(
+            'SELECT * FROM investment_holdings WHERE user_id = ? AND account_id = ? AND isin = ?',
+            (user_id, investment_account_id, row['symbol']),
+        ).fetchone()
+        name = row['name'] or row['symbol']
+        isin = row['symbol']
+        asset_class = TRADE_REPUBLIC_ASSET_CLASS_MAP.get(row['asset_class'], 'ETF')
+    if holding or not create:
+        return holding, False
+    cursor = db.execute(
+        '''INSERT INTO investment_holdings
+           (user_id, account_id, asset_name, ticker, isin, asset_class, currency,
+            quantity, avg_cost, current_price, updated_at)
+           VALUES (?, ?, ?, '', ?, ?, ?, 0, 0, 0, CURRENT_TIMESTAMP)''',
+        (user_id, investment_account_id, name, isin, asset_class, row['currency']),
+    )
+    return db.execute('SELECT * FROM investment_holdings WHERE id = ?', (cursor.lastrowid,)).fetchone(), True
+
+
 def import_tr_investment_ops(db, user_id, investment_account_id, investment_rows):
-    """Create buy operations (and holdings as needed) from Trade Republic rows.
-    Idempotent via investment_operations.id_transaction."""
+    """Create buy/sell/dividend operations (and holdings as needed) from Trade
+    Republic rows. Interest and Saveback rewards become dividends of the 'Cash'
+    holding. Idempotent via investment_operations.id_transaction.
+    Returns (created, already imported, holdings created, not applicable)."""
     ops_created = 0
     ops_skipped = 0
+    ops_unapplied = 0
     holdings_created = 0
 
     for row in investment_rows:
@@ -4817,75 +5182,97 @@ def import_tr_investment_ops(db, user_id, investment_account_id, investment_rows
             ops_skipped += 1
             continue
 
-        try:
-            quantity = Decimal(row['shares']).quantize(DECIMAL_QUANTITY_PLACES)
-            price = Decimal(row['price']).quantize(DECIMAL_MONEY_PLACES)
-        except InvalidOperation:
-            ops_skipped += 1
-            continue
-        if quantity <= 0 or price <= 0 or not row['symbol']:
-            ops_skipped += 1
-            continue
-        amount = (quantity * price).quantize(DECIMAL_MONEY_PLACES)
+        operation = row['operation']
+        fee = tr_decimal_magnitude(row.get('fee'))
+        tax = tr_decimal_magnitude(row.get('tax'))
+        quantity = price = realized_gain = None
 
-        holding = db.execute(
-            'SELECT * FROM investment_holdings WHERE user_id = ? AND account_id = ? AND isin = ?',
-            (user_id, investment_account_id, row['symbol']),
-        ).fetchone()
-        if not holding:
-            asset_class = TRADE_REPUBLIC_ASSET_CLASS_MAP.get(row['asset_class'], 'ETF')
-            cursor = db.execute(
-                '''INSERT INTO investment_holdings
-                   (user_id, account_id, asset_name, ticker, isin, asset_class, currency,
-                    quantity, avg_cost, current_price, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, CURRENT_TIMESTAMP)''',
-                (
-                    user_id,
-                    investment_account_id,
-                    row['name'] or row['symbol'],
-                    '',
-                    row['symbol'],
-                    asset_class,
-                    row['currency'],
-                ),
-            )
-            holding = db.execute(
-                'SELECT * FROM investment_holdings WHERE id = ?', (cursor.lastrowid,)
-            ).fetchone()
-            holdings_created += 1
+        if operation in ('BUY', 'SELL'):
+            try:
+                quantity = Decimal(row['shares']).quantize(DECIMAL_QUANTITY_PLACES)
+                price = Decimal(row['price']).quantize(DECIMAL_MONEY_PLACES)
+            except InvalidOperation:
+                ops_unapplied += 1
+                continue
+            if quantity <= 0 or price <= 0 or not row['symbol']:
+                ops_unapplied += 1
+                continue
 
-        old_qty = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES)
-        old_avg = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
-        new_qty = (old_qty + quantity).quantize(DECIMAL_QUANTITY_PLACES)
-        new_avg = (((old_qty * old_avg) + (quantity * price)) / new_qty).quantize(DECIMAL_MONEY_PLACES) if new_qty > 0 else Decimal('0')
-        new_price = trade_price_or_current(db, holding, row['date'], price)
-        db.execute(
-            '''UPDATE investment_holdings
-               SET quantity = ?, avg_cost = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
-               WHERE id = ? AND user_id = ?''',
-            (float(new_qty), float(new_avg), float(new_price), holding['id'], user_id),
+        # Sells and dividends only apply to a holding that already exists.
+        holding, created = get_tr_holding(
+            db, user_id, investment_account_id, row, create=operation not in ('SELL', 'DIVIDEND'),
         )
+        holdings_created += created
+
+        if operation == 'BUY':
+            # The fee is part of what the units cost.
+            amount = (quantity * price + fee).quantize(DECIMAL_MONEY_PLACES)
+            old_qty = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES)
+            old_avg = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
+            new_qty = (old_qty + quantity).quantize(DECIMAL_QUANTITY_PLACES)
+            new_avg = (((old_qty * old_avg) + amount) / new_qty).quantize(DECIMAL_MONEY_PLACES) if new_qty > 0 else Decimal('0')
+            new_price = trade_price_or_current(db, holding, row['date'], price)
+            db.execute(
+                '''UPDATE investment_holdings
+                   SET quantity = ?, avg_cost = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND user_id = ?''',
+                (float(new_qty), float(new_avg), float(new_price), holding['id'], user_id),
+            )
+            operation_type = 'buy'
+        elif operation == 'SELL':
+            old_qty = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES) if holding else Decimal('0')
+            if not holding or quantity - old_qty > FRACTIONAL_TOLERANCE:
+                ops_unapplied += 1
+                continue
+            old_avg = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
+            new_qty = old_qty - quantity
+            if abs(new_qty) <= FRACTIONAL_TOLERANCE:
+                new_qty = Decimal('0')
+            amount = (quantity * price).quantize(DECIMAL_MONEY_PLACES)
+            realized_gain = ((price - old_avg) * quantity - fee - tax).quantize(DECIMAL_MONEY_PLACES)
+            new_price = trade_price_or_current(db, holding, row['date'], price)
+            db.execute(
+                '''UPDATE investment_holdings
+                   SET quantity = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND user_id = ?''',
+                (float(new_qty.quantize(DECIMAL_QUANTITY_PLACES)), float(new_price), holding['id'], user_id),
+            )
+            operation_type = 'sell'
+        else:
+            # Dividends, interest and Saveback: the export amount is gross, the tax withheld.
+            amount = (Decimal(row['amount']) - tax).quantize(DECIMAL_MONEY_PLACES)
+            if amount <= 0:
+                ops_unapplied += 1
+                continue
+            operation_type = 'dividend'
+
+        note = {
+            'INTEREST_PAYMENT': 'Trade Republic interest',
+            'BENEFITS_SAVEBACK': 'Trade Republic Saveback',
+        }.get(operation, 'Imported from Trade Republic')
         db.execute(
             '''INSERT INTO investment_operations
                (user_id, account_id, holding_id, operation_type, quantity, price_per_unit,
                 amount, currency, is_reinvested, realized_gain, note, operation_date, id_transaction)
-               VALUES (?, ?, ?, 'buy', ?, ?, ?, ?, 0, NULL, ?, ?, ?)''',
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)''',
             (
                 user_id,
                 investment_account_id,
-                holding['id'],
-                float(quantity),
-                float(price),
+                holding['id'] if holding else None,
+                operation_type,
+                float(quantity) if quantity else None,
+                float(price) if price else None,
                 float(amount),
                 row['currency'],
-                'Imported from Trade Republic',
+                float(realized_gain) if realized_gain is not None else None,
+                note,
                 row['date'],
                 row['id_transaction'],
             ),
         )
         ops_created += 1
 
-    return ops_created, ops_skipped, holdings_created
+    return ops_created, ops_skipped, holdings_created, ops_unapplied
 
 
 def parse_bank_import_settings_from_form(source):
@@ -5135,9 +5522,9 @@ def run_bank_import(db, user_id, source, settings):
     plan = build_bank_import_plan(db, user_id, source, settings)
     imported, updated, migrated, errors = upsert_bank_transactions(db, user_id, plan['rows'])
 
-    ops_created = ops_skipped = holdings_created = 0
+    ops_created = ops_skipped = holdings_created = ops_unapplied = 0
     if plan['investment_plan']:
-        ops_created, ops_skipped, holdings_created = import_tr_investment_ops(
+        ops_created, ops_skipped, holdings_created, ops_unapplied = import_tr_investment_ops(
             db, user_id, plan['investment_plan']['account_id'], plan['investment_plan']['rows']
         )
 
@@ -5152,6 +5539,7 @@ def run_bank_import(db, user_id, source, settings):
         'ops_created': ops_created,
         'ops_skipped': ops_skipped,
         'holdings_created': holdings_created,
+        'ops_unapplied': ops_unapplied,
     }
 
 
@@ -5169,6 +5557,8 @@ def bank_import_result_messages(source, result):
             f"Investments: created {result['ops_created']} operations"
             + (f" and {result['holdings_created']} holdings" if result['holdings_created'] else '')
             + (f", skipped {result['ops_skipped']} already imported" if result['ops_skipped'] else '')
+            + (f"; {result['ops_unapplied']} could not be applied (sells without units or "
+               "missing amounts)" if result.get('ops_unapplied') else '')
             + '.',
             'success' if result['ops_created'] or not result['ops_skipped'] else 'info',
         ))
@@ -5432,6 +5822,8 @@ def check_trade_republic_ids(db, user_id, csv_text):
     overlap_ids = [
         row['id_transaction'] for row in parse_trade_republic_csv(csv_text)['rows']
         if row['date'] <= last_date.isoformat() and row['date'] >= from_date
+        # Withholding-tax rows are derived, and may be new for rows imported earlier.
+        and not row['id_transaction'].endswith('_tax')
     ]
     if len(overlap_ids) < 5:
         return None
@@ -5466,6 +5858,53 @@ def sync_trade_republic(db, user_id):
     if skipped:
         details = ', '.join(f'{count} {reason}' for reason, count in sorted(skipped.items()))
         messages.append((f'Trade Republic: skipped events: {details}.', 'info'))
+    try:
+        positions = sync_connectors.fetch_trade_republic_portfolio()
+    except sync_connectors.SyncError as exc:
+        # The import above is already committed; prices just stay as they were.
+        messages.append((f'Trade Republic: prices not updated: {exc}', 'warning'))
+        return messages
+    messages += apply_trade_republic_portfolio(db, user_id, positions)
+    return messages
+
+
+def apply_trade_republic_portfolio(db, user_id, positions):
+    """Set the TR investment account's holdings to the prices TR quotes, and warn
+    where the imported quantity differs from TR's (a missed event)."""
+    settings = get_user_setting(db, user_id, 'bank_import.trade_republic', {}) or {}
+    account_id = settings.get('investment_account_id') if settings.get('create_investments') else None
+    if not account_id:
+        return []
+    holdings = {
+        normalize_isin(row['isin']): row for row in db.execute(
+            'SELECT * FROM investment_holdings WHERE user_id = ? AND account_id = ? AND isin IS NOT NULL',
+            (user_id, int(account_id)),
+        ).fetchall()
+    }
+    updated = 0
+    mismatches = []
+    for position in positions:
+        holding = holdings.get(normalize_isin(position['isin']))
+        if not holding:
+            mismatches.append(f"{position['name']} (not imported, TR has {position['quantity']:f})")
+            continue
+        if holding['asset_class'] not in VALUATION_TRACKED_CLASSES and position['price'] > 0:
+            db.execute(
+                '''UPDATE investment_holdings SET current_price = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND user_id = ?''',
+                (float(position['price'].quantize(DECIMAL_MONEY_PLACES)), holding['id'], user_id),
+            )
+            updated += 1
+        quantity = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES)
+        if abs(quantity - position['quantity']) > Decimal('0.0001'):
+            mismatches.append(f"{holding['asset_name']} (app {quantity.normalize():f}, TR {position['quantity']:f})")
+    db.commit()
+    messages = [(f'Trade Republic: updated the price of {updated} holdings.', 'success')] if updated else []
+    if mismatches:
+        messages.append((
+            'Trade Republic: quantities differ from your TR portfolio: ' + '; '.join(mismatches) + '.',
+            'warning',
+        ))
     return messages
 
 
@@ -5673,15 +6112,23 @@ def sync_bank_connect(source):
     except SyncError as exc:
         flash(f"{config['label']}: {exc}", 'danger')
         return redirect(url_for('sync_page'))
+    if urlsplit(auth_url or '').scheme != 'https':
+        flash(f"{config['label']}: Enable Banking returned an unexpected login address.", 'danger')
+        return redirect(url_for('sync_page'))
     session['enable_banking_state'] = {'state': state, 'source': source}
-    return redirect(auth_url)
+    # A page that forwards instead of a 302: the CSP's form-action 'self' would
+    # block a form POST that redirects to the bank.
+    return render_template('sync_redirect.html', auth_url=auth_url, label=config['label'])
 
 
 def complete_bank_connection(code, state):
-    pending = session.pop('enable_banking_state', None)
-    if not pending or not state or state != pending.get('state'):
+    # Compare before dropping the pending state: a forged link must not cancel it.
+    pending = session.get('enable_banking_state') or {}
+    expected = pending.get('state') or ''
+    if not expected or not state or not hmac.compare_digest(state.encode(), expected.encode()):
         flash('Bank connection expired or did not start here. Click Connect again.', 'danger')
         return redirect(url_for('sync_page'))
+    session.pop('enable_banking_state', None)
     source = pending['source']
     label = BANK_IMPORT_SOURCES[source]['label']
     try:
@@ -5704,8 +6151,16 @@ def complete_bank_connection(code, state):
 @login_required
 def sync_callback():
     if request.args.get('error'):
+        # Only the bank, which knows the state, may cancel a pending connection;
+        # a link from anywhere else must not drop it or put its text on the page.
+        pending = session.get('enable_banking_state') or {}
+        state = request.args.get('state') or ''
+        if not pending.get('state') or not hmac.compare_digest(state.encode(), pending['state'].encode()):
+            flash('Ignored a bank callback that did not start here.', 'warning')
+            return redirect(url_for('sync_page'))
         session.pop('enable_banking_state', None)
-        flash(f"Bank connection cancelled: {request.args.get('error_description') or request.args['error']}", 'warning')
+        reason = (request.args.get('error_description') or request.args['error'])[:200]
+        flash(f'Bank connection cancelled: {reason}', 'warning')
         return redirect(url_for('sync_page'))
     return complete_bank_connection(request.args.get('code'), request.args.get('state'))
 
@@ -5882,7 +6337,8 @@ def import_csv():
         for row_num, row in enumerate(rows, first_row_num):
             def cell(name):
                 index = columns.get(name)
-                return row[index].strip() if index is not None and index < len(row) else ''
+                # The 'Export Transactions (CSV)' file is accepted here, so undo its escaping.
+                return spreadsheet_unescape(row[index].strip()) if index is not None and index < len(row) else ''
 
             if not any(value.strip() for value in row):
                 continue
@@ -5924,7 +6380,7 @@ def import_csv():
                         'account_id': account['id'],
                         'category_id': matched_category_id,
                         'transaction_type': trans_type,
-                        'amount': abs(amount),
+                        'amount': amount,
                         'description': description,
                         'payee': payee,
                         'date': date_value,
@@ -6028,7 +6484,7 @@ def export_full_zip():
     rule_rows = fetch_rules_export_rows(db, current_user.id)
     tx_rows = fetch_transactions_export_rows(db, current_user.id)
 
-    headers_accounts = ['ACCOUNT_NAME', 'ACCOUNT_TYPE', 'CURRENCY', 'CURRENT_BALANCE', 'CREATED_AT']
+    headers_accounts = ACCOUNT_EXPORT_HEADERS
     headers_categories = ['NAME', 'CATEGORY_TYPE', 'ICON', 'COLOR']
     headers_rules = ['PATTERN', 'CATEGORY_NAME', 'CATEGORY_TYPE', 'MATCH_FIELD', 'IS_REGEX', 'PRIORITY']
 
@@ -6084,6 +6540,8 @@ def export_database():
     snapshot = sqlite3.connect(':memory:')
     try:
         db.backup(snapshot)
+        # Rebuild the copy so free pages (old deleted rows) are not in the download.
+        snapshot.execute('VACUUM')
         payload = snapshot.serialize()
     finally:
         snapshot.close()
@@ -6121,6 +6579,10 @@ def export_full_xlsx():
         ws.append(headers)
         for row in rows:
             ws.append([row.get(header, '') for header in headers])
+            for cell in ws[ws.max_row]:
+                if cell.data_type == 'f':
+                    # openpyxl turns text starting with '=' into a formula; keep it text.
+                    cell.data_type = 's'
 
     metadata_rows = [
         {'KEY': 'format_version', 'VALUE': '1.0'},
@@ -6133,7 +6595,7 @@ def export_full_xlsx():
     ]
 
     write_sheet('Metadata', ['KEY', 'VALUE'], metadata_rows)
-    write_sheet('Accounts', ['ACCOUNT_NAME', 'ACCOUNT_TYPE', 'CURRENCY', 'CURRENT_BALANCE', 'CREATED_AT'], account_rows)
+    write_sheet('Accounts', ACCOUNT_EXPORT_HEADERS, account_rows)
     write_sheet('Categories', ['NAME', 'CATEGORY_TYPE', 'ICON', 'COLOR'], category_rows)
     write_sheet('Rules', ['PATTERN', 'CATEGORY_NAME', 'CATEGORY_TYPE', 'MATCH_FIELD', 'IS_REGEX', 'PRIORITY'], rule_rows)
     write_sheet('Transactions', TRANSACTION_EXPORT_HEADERS, tx_rows)
@@ -6210,6 +6672,20 @@ def import_rules_csv():
     return redirect(url_for('import_csv'))
 
 
+def check_backup_zip_limits(package):
+    """Uncompressed-size limits: per member, in total, and no duplicate names
+    (a repeated name would be read again and again past the per-member check)."""
+    members = package.infolist()
+    names = [member.filename for member in members]
+    if (
+        len(members) > BACKUP_MAX_MEMBERS
+        or len(set(names)) != len(names)
+        or any(member.file_size > BACKUP_MAX_MEMBER_BYTES for member in members)
+        or sum(member.file_size for member in members) > BACKUP_MAX_TOTAL_BYTES
+    ):
+        raise ValueError('Backup package is too large or malformed.')
+
+
 @app.route('/import/full', methods=['POST'])
 @login_required
 def import_full_package():
@@ -6233,9 +6709,7 @@ def import_full_package():
     try:
         if filename.endswith('.zip'):
             package = zipfile.ZipFile(io.BytesIO(file.read()))
-            members = package.infolist()
-            if len(members) > BACKUP_MAX_MEMBERS or any(m.file_size > BACKUP_MAX_MEMBER_BYTES for m in members):
-                raise ValueError('Backup package is too large.')
+            check_backup_zip_limits(package)
 
             if 'accounts.csv' in package.namelist():
                 account_rows = csv_text_to_dict_rows(package.read('accounts.csv').decode('utf-8'))
@@ -6251,6 +6725,8 @@ def import_full_package():
 
         elif filename.endswith('.xlsx'):
             raw = file.read()
+            # An .xlsx is a ZIP too: refuse decompression bombs before openpyxl parses it.
+            check_backup_zip_limits(zipfile.ZipFile(io.BytesIO(raw)))
             account_rows = read_xlsx_sheet_rows(io.BytesIO(raw), 'Accounts')
             category_rows = read_xlsx_sheet_rows(io.BytesIO(raw), 'Categories')
             rule_rows = read_xlsx_sheet_rows(io.BytesIO(raw), 'Rules')
@@ -6810,20 +7286,69 @@ def reports():
 @app.errorhandler(413)
 def upload_too_large(_error):
     flash('That file is too large (limit 25 MB).', 'danger')
-    return redirect(request.referrer or url_for('dashboard'))
+    referrer = urlsplit(request.referrer or '')
+    same_site = referrer.netloc == request.host and referrer.path.startswith('/')
+    return redirect(referrer.path if same_site else url_for('dashboard'))
+
+
+# Pages another site may not even trigger: whole-data downloads.
+CROSS_SITE_BLOCKED_GET_PREFIXES = ('/export/',)
 
 
 @app.before_request
 def reject_cross_site_writes():
     """CSRF guard: a state-changing request must come from one of this site's own pages."""
+    # Sec-Fetch-Site is set by the browser itself (pages can't forge it).
+    fetch_site = request.headers.get('Sec-Fetch-Site')
+    cross_site = fetch_site in ('cross-site', 'same-site')
     if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        if cross_site and request.path.startswith(CROSS_SITE_BLOCKED_GET_PREFIXES):
+            abort(403)
         return None
+    if cross_site:
+        abort(403)
     source = request.headers.get('Origin') or request.headers.get('Referer')
     if source is None:
         return None  # non-browser clients (curl, tests) send neither header
     if urlsplit(source).netloc != request.host:
         abort(403)
     return None
+
+
+CONTENT_SECURITY_POLICY = '; '.join((
+    "default-src 'self'",
+    # Inline <script> blocks and on* handlers in the templates need 'unsafe-inline'.
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+    "font-src 'self' https://cdn.jsdelivr.net",
+    "img-src 'self' data:",
+    # No page script may send data anywhere but this app.
+    "connect-src 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "object-src 'none'",
+))
+
+
+@app.after_request
+def add_security_headers(response):
+    headers = response.headers
+    headers.setdefault('Content-Security-Policy', CONTENT_SECURITY_POLICY)
+    headers.setdefault('X-Frame-Options', 'DENY')
+    headers.setdefault('X-Content-Type-Options', 'nosniff')
+    # 'same-origin', not 'no-referrer': forms rely on Origin, which no-referrer turns into 'null'.
+    headers.setdefault('Referrer-Policy', 'same-origin')
+    headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()')
+    headers.setdefault('Cross-Origin-Opener-Policy', 'same-origin')
+    headers.setdefault('Cross-Origin-Resource-Policy', 'same-origin')
+    if not request.path.startswith('/static/'):
+        # Financial pages and exports must not be written to the browser's disk cache.
+        headers['Cache-Control'] = 'no-store'
+        headers.pop('Expires', None)
+        headers.pop('ETag', None)
+        headers.pop('Last-Modified', None)
+    return response
 
 
 # Initialize database on first request

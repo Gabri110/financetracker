@@ -20,11 +20,12 @@ databases may still contain unused `email_inboxes` / `email_transactions` tables
 ## Running the web app
 
 ```bash
-python -m venv .venv && .venv\Scripts\activate   # Windows; use source .venv/bin/activate on *nix
-pip install -r requirements-dev.txt
-python app.py      # http://localhost:8000 (FLASK_DEBUG=1 for the debugger)
-pytest             # test suite
+uv venv && uv pip install -r requirements-dev.txt   # Python version pinned in .python-version
+uv run python app.py   # http://localhost:8000 (FLASK_DEBUG=1 for the debugger)
+uv run pytest          # test suite
 ```
+
+Use `uv` for all Python work here (venv, installs, running); not bare `pip`/`python -m venv`.
 
 The SQLite DB is auto-created on first request via `init_db()`, which then runs the schema
 migrations. Default path is `finance.db` in the repo root (override with `DATABASE`). Register
@@ -54,6 +55,11 @@ folders) on the `/data` volume.
   by `PRAGMA user_version`); never edit or reorder existing ones. New tables can also go in
   the `CREATE TABLE IF NOT EXISTS` script in `init_db()`. Never delete `finance.db` to
   "rebuild" — it is real data.
+- **Balances:** `accounts.opening_balance` + income - expense + transfers. Income/expense
+  amounts are positive magnitudes; a `transfer` row's amount is **signed** (+ in, - out), and
+  the two legs of a transfer between own accounts point at each other (`transfer_peer_id`).
+  Use `signed_transaction_amount` / the `transaction_amount` macro to show amounts.
+  `upsert_transaction_by_external_id` takes the signed bank amount.
 - **Form numbers:** use `form_amount()` (raises `FormInputError`, shown as a flash message)
   rather than bare `float(request.form[...])`.
 
@@ -110,9 +116,28 @@ folders) on the `/data` volume.
 
 ## Security model
 
-Single user on localhost. Deliberately **not** implemented (revisit before exposing the app):
-per-user import folders (`data/raw` is shared), ownership checks on every form ID, per-user
-exchange rates, regex-rule ReDoS limits, and spreadsheet formula escaping in exports.
+Single user on localhost, holding real financial data; the GitHub fork is **public**.
+In place (keep it that way; `tests/test_security.py` covers it):
+- `TRUSTED_HOSTS` (`localhost`, `127.0.0.1` plus the `TRUSTED_HOSTS` env names) answers any
+  other `Host` with 400, so a DNS-rebinding website can't reach the app.
+- `reject_cross_site_writes`: Origin/Referer must match, and `Sec-Fetch-Site: cross-site|same-site`
+  is refused for writes and for every `/export/*` download.
+- `add_security_headers`: CSP (`connect-src 'self'`, `form-action 'self'`, `frame-ancestors 'none'`),
+  `X-Frame-Options`, `nosniff`, `Referrer-Policy: same-origin`, `Cache-Control: no-store`. A form
+  POST must not 302 to another site (form-action blocks it): render a forwarding page instead
+  (`sync_redirect.html`).
+- Sessions carry `users.session_token` (`User.get_id` = `id:token`); logout and password change
+  rotate it, which kills every copied cookie. Logins and password changes are throttled per
+  (address, username) in process memory (`reserve_login_attempt`, `LOGIN_MAX_FAILURES`).
+- `load_secret_key` refuses the placeholder keys published in old history.
+- CSV/XLSX exports neutralise formula-like text (`spreadsheet_safe`); `/import` and backup
+  restores undo it exactly (`spreadsheet_unescape`).
+- Outbound fetches go through `fetch_url_bytes` (HTTPS only, size-capped). Price lookups still
+  tell Yahoo/Stooq which tickers you hold.
+
+Deliberately **not** implemented (revisit before exposing the app): per-user import folders
+(`data/raw` is shared), ownership checks on every form ID, per-user exchange rates, and regex-rule
+ReDoS limits. Bootstrap/Chart.js still load from cdn.jsdelivr.net (allowed in the CSP).
 
 ## Notes
 
