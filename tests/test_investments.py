@@ -60,6 +60,41 @@ def test_evolution_baseline_includes_deposits_since_last_valuation(client, db, u
     assert valuation_returns(db, holding_id) == [pytest.approx(0), pytest.approx(10)]
 
 
+def test_a_back_dated_evolution_keeps_the_newer_value(client, db, user_id):
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'Mintos Lending', 1, 1000, 1000)
+    client.post('/investments/evolution/add', data={
+        'holding_id': holding_id, 'valuation_date': f'{YEAR}-10-01', 'total_value': '1100',
+    })
+    client.post('/investments/evolution/add', data={  # back-fill an older month
+        'holding_id': holding_id, 'valuation_date': f'{YEAR}-09-01', 'total_value': '1050',
+    })
+    price = db.execute('SELECT current_price FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()[0]
+    assert price == pytest.approx(1100)
+    assert db.execute('SELECT COUNT(*) FROM investment_valuations').fetchone()[0] == 2
+
+
+def test_dashboard_totals_ignore_accounts_kept_off_the_dashboard(app, db, user_id):
+    shown = make_investment_account(db, user_id, name='Shown')
+    hidden = make_investment_account(db, user_id, name='Hidden')
+    db.execute('UPDATE accounts SET is_investment_dashboard = 0 WHERE id = ?', (hidden,))
+    db.commit()
+    for account_id, amount in ((shown, 10), (hidden, 1000)):
+        holding_id = make_holding(db, user_id, account_id, 'ETF', 1, 100, 100)
+        add_operation(db, user_id, account_id, holding_id, 'dividend', amount, f'{YEAR}-01-15')
+        db.execute(
+            '''INSERT INTO investment_operations (user_id, account_id, holding_id, operation_type, amount,
+                                                  realized_gain, currency, operation_date)
+               VALUES (?, ?, ?, 'sell', 0, ?, 'EUR', ?)''',
+            (user_id, account_id, holding_id, amount, f'{YEAR}-01-20'),
+        )
+    db.commit()
+    with app.test_request_context():
+        data = ft.build_investment_dashboard_data(ft.get_db(), user_id, 'EUR')
+    assert data['realized_gain'] == pytest.approx(10)
+    assert data['dividend_ytd'] == pytest.approx(10)
+
+
 def test_fixed_income_evolution_uses_current_position(client, db, user_id):
     account_id = make_investment_account(db, user_id)
     holding_id = make_holding(db, user_id, account_id, 'Fixed Income Fund', 20, 100, 100)

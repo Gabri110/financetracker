@@ -2339,12 +2339,16 @@ def build_investment_dashboard_data(db, user_id, base_currency):
 
     unrealized_gain = total_portfolio_value - invested_capital
 
+    # Same accounts as the holdings above: operations of accounts kept off the
+    # investment dashboard must not inflate its Realized and Dividends totals.
     realized_gain = sum(
         convert_amount(db, row['realized_gain'] or 0, row['currency'], base_currency)
         for row in db.execute(
-            '''SELECT realized_gain, currency
-               FROM investment_operations
-               WHERE user_id = ? AND operation_type = 'sell' ''',
+            '''SELECT o.realized_gain, o.currency
+               FROM investment_operations o
+               JOIN accounts a ON a.id = o.account_id
+               WHERE o.user_id = ? AND o.operation_type = 'sell'
+                 AND COALESCE(a.is_investment_dashboard, 0) = 1''',
             (user_id,),
         ).fetchall()
     )
@@ -2352,9 +2356,11 @@ def build_investment_dashboard_data(db, user_id, base_currency):
     current_month = datetime.now().strftime('%Y-%m')
     current_year = datetime.now().strftime('%Y')
     dividend_rows = db.execute(
-        '''SELECT amount, currency, operation_date
-           FROM investment_operations
-           WHERE user_id = ? AND operation_type = 'dividend' ''',
+        '''SELECT o.amount, o.currency, o.operation_date
+           FROM investment_operations o
+           JOIN accounts a ON a.id = o.account_id
+           WHERE o.user_id = ? AND o.operation_type = 'dividend'
+             AND COALESCE(a.is_investment_dashboard, 0) = 1''',
         (user_id,),
     ).fetchall()
 
@@ -3631,6 +3637,15 @@ def add_investment_snapshot():
     return redirect(url_for('investments'))
 
 
+def is_latest_valuation(db, user_id, holding_id, valuation_date):
+    """A back-dated valuation (a back-fill, an older statement) is history: only
+    the newest one may set the holding's current value."""
+    return not db.execute(
+        'SELECT 1 FROM investment_valuations WHERE user_id = ? AND holding_id = ? AND valuation_date > ? LIMIT 1',
+        (user_id, holding_id, valuation_date),
+    ).fetchone()
+
+
 def apply_mintos_evolution(db, user_id, holding, valuation_date, total_value, note='', base_value=None):
     """Set a Mintos Lending holding's current total value at a date: record a
     valuation whose return_amount is the change vs the base value (the previous
@@ -3659,12 +3674,13 @@ def apply_mintos_evolution(db, user_id, holding, valuation_date, total_value, no
             note,
         ),
     )
-    db.execute(
-        '''UPDATE investment_holdings
-           SET quantity = 1, current_price = ?, updated_at = CURRENT_TIMESTAMP
-           WHERE id = ? AND user_id = ?''',
-        (float(total_value), holding['id'], user_id),
-    )
+    if is_latest_valuation(db, user_id, holding['id'], valuation_date):
+        db.execute(
+            '''UPDATE investment_holdings
+               SET quantity = 1, current_price = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND user_id = ?''',
+            (float(total_value), holding['id'], user_id),
+        )
     return {'total_value': total_value, 'return_amount': return_amount, 'return_pct': return_pct}
 
 
@@ -3761,12 +3777,13 @@ def add_investment_evolution():
         ),
     )
 
-    db.execute(
-        '''UPDATE investment_holdings
-           SET quantity = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
-           WHERE id = ? AND user_id = ?''',
-        (float(quantity_to_store), float(new_price), holding['id'], current_user.id),
-    )
+    if is_latest_valuation(db, current_user.id, holding['id'], valuation_date):
+        db.execute(
+            '''UPDATE investment_holdings
+               SET quantity = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND user_id = ?''',
+            (float(quantity_to_store), float(new_price), holding['id'], current_user.id),
+        )
 
     db.commit()
     flash('Evolution recorded and returns auto-computed.', 'success')
