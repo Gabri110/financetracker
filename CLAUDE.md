@@ -47,7 +47,9 @@ folders) on the `/data` volume.
 - **Auth:** `flask-login`; routes are gated with `@login_required`. Passwords hashed with
   `pbkdf2:sha256` (`hash_password`). CSRF protection is the `reject_cross_site_writes`
   Origin/Referer check plus `SameSite=Lax` cookies — no tokens needed in forms.
-- **Templates:** Jinja in `templates/`, Bootstrap-based, charts via Chart.js (CDN). Values
+- **Templates:** Jinja in `templates/`, Bootstrap-based, charts via Chart.js. Bootstrap, Bootstrap
+  Icons and Chart.js are vendored, byte-identical to their npm releases, in `static/vendor/`
+  (no CDN; the CSP allows only `'self'`). Values
   placed inside `<script>` must go through `|tojson`. Shared fragments live in
   `templates/_macros.html`. Jinja globals: `format_currency`, `user_base_currency()`,
   `supported_currencies`, `registration_open()`.
@@ -137,7 +139,7 @@ In place (keep it that way; `tests/test_security.py` covers it):
 
 Deliberately **not** implemented (revisit before exposing the app): per-user import folders
 (`data/raw` is shared), ownership checks on every form ID, per-user exchange rates, and regex-rule
-ReDoS limits. Bootstrap/Chart.js still load from cdn.jsdelivr.net (allowed in the CSP).
+ReDoS limits.
 
 ## Notes
 

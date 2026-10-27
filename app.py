@@ -7317,12 +7317,14 @@ def reject_cross_site_writes():
 
 CONTENT_SECURITY_POLICY = '; '.join((
     "default-src 'self'",
+    # Bootstrap, its icons and Chart.js are served from static/vendor/, so no third-party
+    # origin can run code next to your balances or the pasted Revolut cURL.
     # Inline <script> blocks and on* handlers in the templates need 'unsafe-inline'.
-    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
-    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
-    "font-src 'self' https://cdn.jsdelivr.net",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self'",
     "img-src 'self' data:",
-    # No page script may send data anywhere but this app.
+    # fetch/XHR/beacons can only reach this app (navigation is not covered by the CSP).
     "connect-src 'self'",
     "form-action 'self'",
     "frame-ancestors 'none'",

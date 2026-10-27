@@ -1,6 +1,7 @@
 """Security hardening: host allow-list, headers, sessions, CSRF, exports, Sync."""
 import csv
 import io
+import re
 import zipfile
 
 import openpyxl
@@ -53,6 +54,37 @@ def test_pages_carry_security_headers_and_are_not_cached(client):
     assert response.headers['X-Content-Type-Options'] == 'nosniff'
     assert response.headers['Referrer-Policy'] == 'same-origin'
     assert response.headers['Cache-Control'] == 'no-store'
+
+
+def test_csp_trusts_no_third_party_origin(client):
+    csp = client.get('/dashboard').headers['Content-Security-Policy']
+    assert 'http' not in csp
+    assert "script-src 'self' 'unsafe-inline';" in csp
+
+
+@pytest.mark.parametrize('path', ['/login', '/dashboard', '/sync'])
+def test_pages_load_scripts_and_styles_only_from_this_app(app, client, path):
+    page_client = client if path != '/login' else app.test_client()
+    html = page_client.get(path).get_data(as_text=True)
+    sources = re.findall(r'<(?:script|link)[^>]+(?:src|href)="([^"]+)"', html)
+    assert sources
+    assert all(source.startswith('/static/vendor/') for source in sources), sources
+
+
+def test_vendored_assets_and_icon_fonts_are_served(app):
+    anonymous = app.test_client()
+    for path, mimetype in [
+        ('/static/vendor/bootstrap-5.3.2/bootstrap.min.css', 'text/css'),
+        ('/static/vendor/bootstrap-5.3.2/bootstrap.bundle.min.js', 'text/javascript'),
+        ('/static/vendor/bootstrap-icons-1.11.1/bootstrap-icons.min.css', 'text/css'),
+        ('/static/vendor/bootstrap-icons-1.11.1/fonts/bootstrap-icons.woff2', 'font/woff2'),
+        ('/static/vendor/chart.js-4.4.0/chart.umd.js', 'text/javascript'),
+    ]:
+        response = anonymous.get(path)
+        assert response.status_code == 200, path
+        assert response.mimetype == mimetype, path
+        assert response.headers.get('Cache-Control') != 'no-store'
+        response.close()
 
 
 def test_health_reveals_nothing_but_status(app):
