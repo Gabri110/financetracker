@@ -72,6 +72,17 @@ def test_the_banks_transfers_label_without_a_rule_is_still_a_transfer(app, db, u
     assert db.execute('SELECT transaction_type FROM transactions').fetchone()[0] == 'transfer'
 
 
+def test_a_category_name_like_the_label_does_not_override_it(app, db, user_id):
+    account_id = make_account(db, user_id)
+    db.execute("INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Transfers to family', 'expense')",
+               (user_id,))
+    db.commit()
+    ft.upsert_bank_transactions(db, user_id, [
+        bank_row(account_id, '-200', category_text='transfers', payee='Me', description='To savings'),
+    ])
+    assert db.execute('SELECT transaction_type FROM transactions').fetchone()[0] == 'transfer'
+
+
 def test_csv_import_expense_rule_beats_a_transfer_like_category(client, db, user_id):
     account_id = make_account(db, user_id)
     add_rule(db, user_id, 'landlord', 'Housing', match_field='payee')

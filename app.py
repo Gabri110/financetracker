@@ -1974,15 +1974,17 @@ def auto_categorize_transaction(user_id, description, payee, rules=None):
 
 
 def match_import_category(user_id, rules, categories, description, payee, category_text):
-    """Category for an imported row: a user rule first, else a loose name match
-    against the category text the bank export provides."""
+    """(category id, matched by a user rule) for an imported row: a user rule first,
+    else a loose name match against the category text the bank export provides."""
     category_id = auto_categorize_transaction(user_id, description, payee or category_text, rules=rules)
-    if not category_id and category_text:
+    if category_id:
+        return category_id, True
+    if category_text:
         text = category_text.lower()
         for cat in categories:
             if cat['name'].lower() in text or text in cat['name'].lower():
-                return cat['id']
-    return category_id
+                return cat['id'], False
+    return None, False
 
 
 def upsert_transaction_by_external_id(db, user_id, values, match_ids, account_scope=None):
@@ -5307,19 +5309,19 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
     for row in prepared_rows:
         try:
             category_text = row['category_text']
-            matched_category_id = match_import_category(
+            matched_category_id, by_rule = match_import_category(
                 user_id, rules, categories, row['description'], row['payee'], category_text
             )
 
             transaction_type = row['transaction_type']
             matched_category = categories_by_id.get(matched_category_id)
             # Transfer categories force transfer type, but never downgrade a row the
-            # parser already marked as transfer. The bank's own "transfers" label only
-            # decides when nothing matched: a rule mapping the payee to an expense
-            # category (rent paid by transfer) must keep it in expenses and budgets.
+            # parser already marked as transfer. The bank's own "transfers" label gives
+            # way only to a user rule (rent paid by transfer stays an expense), not to a
+            # category whose name merely resembles the label.
             if transaction_type != 'transfer' and (
                 (matched_category and matched_category['category_type'] == 'transfer')
-                or (not matched_category and is_transfer_like_category(category_text))
+                or (not by_rule and is_transfer_like_category(category_text))
             ):
                 transaction_type = 'transfer'
 
@@ -6615,15 +6617,15 @@ def import_csv():
             if trans_type not in ('income', 'expense', 'transfer'):
                 trans_type = 'income' if amount >= 0 else 'expense'
 
-            rule_category_id = match_import_category(
+            found_category_id, by_rule = match_import_category(
                 current_user.id, rules, categories, description, payee, category_csv
             )
-            matched_category_id = rule_category_id or default_category_id
+            matched_category_id = found_category_id or default_category_id
             matched_category = categories_by_id.get(matched_category_id)
             # Transfer categories should be imported as transfer regardless of amount sign;
-            # a transfer-like CATEGORY text only when no rule or category name matched.
+            # a transfer-like CATEGORY text unless a user rule matched.
             if (matched_category and matched_category['category_type'] == 'transfer') or (
-                not rule_category_id and is_transfer_like_category(category_csv)
+                not by_rule and is_transfer_like_category(category_csv)
             ):
                 trans_type = 'transfer'
 
