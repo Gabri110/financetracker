@@ -809,9 +809,10 @@ def ensure_daily_rates(db, base_currency):
         db.rollback()
 
 
-def sync_rates_for_base(db, base_currency):
+def sync_rates_for_base(db, base_currency, rates=None):
     base_currency = normalize_currency(base_currency)
-    rates = fetch_ecb_rates_for_base(base_currency)
+    if rates is None:
+        rates = fetch_ecb_rates_for_base(base_currency)
     upserted = 0
 
     for from_currency, rate in rates.items():
@@ -1858,18 +1859,21 @@ def reset_exchange_rate():
     db = get_db()
     from_currency = normalize_currency(request.form.get('from_currency', ''))
     to_currency = normalize_currency(request.form.get('to_currency', ''))
+    base_currency = get_user_base_currency(current_user.id)
+    # Fetch first: dropping the manual rate while the ECB is unreachable would leave
+    # the pair with no rate at all until the next day's sync.
+    try:
+        rates = fetch_ecb_rates_for_base(base_currency)
+    except Exception:
+        flash(f'The ECB is unreachable now; {from_currency} -> {to_currency} keeps its manual rate.', 'warning')
+        return redirect(url_for('options'))
     db.execute(
         "DELETE FROM exchange_rates WHERE from_currency = ? AND to_currency = ? AND provider = 'manual'",
         (from_currency, to_currency),
     )
+    sync_rates_for_base(db, base_currency, rates)
     db.commit()
-    try:
-        sync_rates_for_base(db, get_user_base_currency(current_user.id))
-        db.commit()
-        flash(f'{from_currency} -> {to_currency} now follows the ECB rate.', 'success')
-    except Exception:
-        db.rollback()
-        flash(f'{from_currency} -> {to_currency} will follow the ECB rate from the next sync (the ECB is unreachable now).', 'warning')
+    flash(f'{from_currency} -> {to_currency} now follows the ECB rate.', 'success')
     return redirect(url_for('options'))
 
 

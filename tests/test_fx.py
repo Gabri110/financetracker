@@ -89,6 +89,20 @@ def test_use_ecb_drops_a_manual_rate(client, db):
     assert usd_eur(db) == (0.9, 'ecb')
 
 
+def test_use_ecb_keeps_the_manual_rate_while_the_ecb_is_unreachable(client, db, monkeypatch):
+    client.get('/dashboard')
+    client.post('/options/rates/update', data={'from_currency': 'USD', 'to_currency': 'EUR', 'rate': '0.5'})
+
+    def offline(base):
+        raise OSError('network unreachable')
+
+    monkeypatch.setattr(ft, 'fetch_ecb_rates_for_base', offline)
+    page = client.post('/options/rates/reset', data={'from_currency': 'USD', 'to_currency': 'EUR'},
+                       follow_redirects=True).get_data(as_text=True)
+    assert 'keeps its manual rate' in page
+    assert usd_eur(db) == (0.5, 'manual')
+
+
 def test_sync_now_counts_only_the_rates_it_changed(client, db):
     client.get('/dashboard')
     client.post('/options/rates/update', data={'from_currency': 'USD', 'to_currency': 'EUR', 'rate': '0.5'})
