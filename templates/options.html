@@ -148,6 +148,13 @@
                                     Save
                                 </button>
                             </form>
+                            {% if row.provider == 'manual' %}
+                            <form method="POST" action="{{ url_for('reset_exchange_rate') }}" class="mt-1">
+                                <input type="hidden" name="from_currency" value="{{ row.from_currency }}">
+                                <input type="hidden" name="to_currency" value="{{ row.to_currency }}">
+                                <button type="submit" class="btn btn-sm btn-link p-0">Use ECB</button>
+                            </form>
+                            {% endif %}
                             {% endif %}
                         </td>
                     </tr>

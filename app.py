@@ -816,7 +816,7 @@ def sync_rates_for_base(db, base_currency):
     upserted = 0
 
     for from_currency, rate in rates.items():
-        db.execute(
+        cursor = db.execute(
             # A rate set by hand under Options stays until it is changed by hand.
             '''INSERT INTO exchange_rates (from_currency, to_currency, rate, provider, updated_at)
                VALUES (?, ?, ?, 'ecb', CURRENT_TIMESTAMP)
@@ -825,8 +825,7 @@ def sync_rates_for_base(db, base_currency):
                WHERE COALESCE(exchange_rates.provider, '') != 'manual' ''',
             (from_currency, base_currency, rate),
         )
-
-        upserted += 1
+        upserted += cursor.rowcount  # 0 for a manual rate left in place
 
     invalidate_rate_cache()
     return upserted
@@ -1832,10 +1831,40 @@ def sync_exchange_rates():
     try:
         upserted = sync_rates_for_base(db, base_currency)
         db.commit()
-        flash(f'Synced {upserted} ECB exchange rates for {base_currency}.', 'success')
+        kept = db.execute(
+            "SELECT COUNT(*) FROM exchange_rates WHERE to_currency = ? AND provider = 'manual'", (base_currency,)
+        ).fetchone()[0]
+        flash(
+            f'Synced {upserted} ECB exchange rates for {base_currency}.'
+            + (f' Kept {kept} manual rate(s); use "Use ECB" on a row to drop one.' if kept else ''),
+            'success',
+        )
     except Exception as exc:
         flash(f'Failed to sync ECB rates: {exc}', 'danger')
 
+    return redirect(url_for('options'))
+
+
+@app.route('/options/rates/reset', methods=['POST'])
+@login_required
+def reset_exchange_rate():
+    """Drop a manual rate so the pair goes back to the ECB rate (direct or crossed
+    through the base currency)."""
+    db = get_db()
+    from_currency = normalize_currency(request.form.get('from_currency', ''))
+    to_currency = normalize_currency(request.form.get('to_currency', ''))
+    db.execute(
+        "DELETE FROM exchange_rates WHERE from_currency = ? AND to_currency = ? AND provider = 'manual'",
+        (from_currency, to_currency),
+    )
+    db.commit()
+    try:
+        sync_rates_for_base(db, get_user_base_currency(current_user.id))
+        db.commit()
+        flash(f'{from_currency} -> {to_currency} now follows the ECB rate.', 'success')
+    except Exception:
+        db.rollback()
+        flash(f'{from_currency} -> {to_currency} will follow the ECB rate from the next sync (the ECB is unreachable now).', 'warning')
     return redirect(url_for('options'))
 
 
@@ -1858,6 +1887,15 @@ def update_exchange_rate():
             raise FormInputError('Rate must be a valid positive number.')
     except FormInputError as exc:
         flash(str(exc), 'danger')
+        return redirect(url_for('options'))
+
+    # The form is pre-filled with the stored rate at 6 decimals: saving it unchanged
+    # must not pin an ECB rate as a manual one (which the daily sync then keeps).
+    existing = db.execute(
+        'SELECT rate FROM exchange_rates WHERE from_currency = ? AND to_currency = ?', (from_currency, to_currency)
+    ).fetchone()
+    if existing and round(existing['rate'], 6) == round(rate, 6):
+        flash(f'Rate {from_currency} -> {to_currency} unchanged.', 'info')
         return redirect(url_for('options'))
 
     db.execute(

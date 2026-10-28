@@ -67,6 +67,36 @@ def test_a_manual_rate_entered_today_does_not_skip_the_ecb_sync(client, db, monk
     assert calls == ['EUR']
 
 
+def usd_eur(db):
+    return tuple(db.execute(
+        "SELECT rate, provider FROM exchange_rates WHERE from_currency = 'USD' AND to_currency = 'EUR'"
+    ).fetchone())
+
+
+def test_saving_an_unchanged_rate_does_not_pin_it(client, db):
+    client.get('/dashboard')  # ECB: 1 USD = 0.9 EUR
+    client.post('/options/rates/update', data={'from_currency': 'USD', 'to_currency': 'EUR', 'rate': '0.900000'})
+    assert usd_eur(db) == (0.9, 'ecb')
+
+
+def test_use_ecb_drops_a_manual_rate(client, db):
+    client.get('/dashboard')
+    client.post('/options/rates/update', data={'from_currency': 'USD', 'to_currency': 'EUR', 'rate': '0.5'})
+    assert usd_eur(db) == (0.5, 'manual')
+    assert 'Use ECB' in client.get('/options').get_data(as_text=True)
+
+    client.post('/options/rates/reset', data={'from_currency': 'USD', 'to_currency': 'EUR'})
+    assert usd_eur(db) == (0.9, 'ecb')
+
+
+def test_sync_now_counts_only_the_rates_it_changed(client, db):
+    client.get('/dashboard')
+    client.post('/options/rates/update', data={'from_currency': 'USD', 'to_currency': 'EUR', 'rate': '0.5'})
+    page = client.post('/options/sync-rates', follow_redirects=True).get_data(as_text=True)
+    assert f'Synced {len(fake_fetch_rates("EUR")) - 1} ECB exchange rates' in page
+    assert 'Kept 1 manual rate' in page
+
+
 def test_a_quote_without_currency_is_not_converted(app):
     with app.test_request_context():
         assert ft.convert_quote_to_holding_currency(ft.get_db(), 100, None, 'USD', 'EUR') == 100
