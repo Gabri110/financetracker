@@ -2164,9 +2164,11 @@ def trade_price_or_current(db, holding, trade_date, trade_price):
     current = Decimal(str(holding['current_price'] or 0)).quantize(DECIMAL_MONEY_PLACES)
     if current <= 0:
         return trade_price
+    # A reinvested dividend buys shares at a price too, so it counts as a trade.
     latest_trade = db.execute(
         '''SELECT MAX(operation_date) FROM investment_operations
-           WHERE holding_id = ? AND operation_type IN ('buy', 'sell')''',
+           WHERE holding_id = ?
+             AND (operation_type IN ('buy', 'sell') OR (operation_type = 'dividend' AND is_reinvested = 1))''',
         (holding['id'],),
     ).fetchone()[0]
     if latest_trade is None or (trade_date or '') >= latest_trade:
@@ -2348,7 +2350,7 @@ def build_investment_dashboard_data(db, user_id, base_currency):
                FROM investment_operations o
                JOIN accounts a ON a.id = o.account_id
                WHERE o.user_id = ? AND o.operation_type = 'sell'
-                 AND COALESCE(a.is_investment_dashboard, 0) = 1''',
+                 AND a.account_type = 'investment' AND COALESCE(a.is_investment_dashboard, 0) = 1''',
             (user_id,),
         ).fetchall()
     )
@@ -2360,7 +2362,7 @@ def build_investment_dashboard_data(db, user_id, base_currency):
            FROM investment_operations o
            JOIN accounts a ON a.id = o.account_id
            WHERE o.user_id = ? AND o.operation_type = 'dividend'
-             AND COALESCE(a.is_investment_dashboard, 0) = 1''',
+             AND a.account_type = 'investment' AND COALESCE(a.is_investment_dashboard, 0) = 1''',
         (user_id,),
     ).fetchall()
 
@@ -4894,12 +4896,17 @@ def import_mintos_statement(db, user_id, holding, plan):
     }
     invested = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
     value = Decimal(str(holding['current_price'] or 0)).quantize(DECIMAL_MONEY_PLACES)
+    # A deposit dated on or before the newest valuation is already inside that value
+    # (same rule as get_net_contributions); only later ones raise the current value.
+    latest = get_latest_valuation(db, user_id, holding['id'])
+    value_cutoff = latest['valuation_date'] if latest else ''
     deposits_created = 0
     for dep in plan['deposits']:
         if dep['id_transaction'] in existing_ids:
             continue
         invested = (invested + dep['amount']).quantize(DECIMAL_MONEY_PLACES)
-        value = (value + dep['amount']).quantize(DECIMAL_MONEY_PLACES)
+        if dep['date'] > value_cutoff:
+            value = (value + dep['amount']).quantize(DECIMAL_MONEY_PLACES)
         db.execute(
             '''UPDATE investment_holdings
                SET quantity = 1, avg_cost = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP

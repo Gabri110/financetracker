@@ -74,6 +74,25 @@ def test_a_back_dated_evolution_keeps_the_newer_value(client, db, user_id):
     assert db.execute('SELECT COUNT(*) FROM investment_valuations').fetchone()[0] == 2
 
 
+def test_an_older_mintos_statement_does_not_add_its_deposits_to_a_newer_value(client, db, user_id):
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'Mintos Lending', 1, 1000, 1000)
+    client.post('/investments/evolution/add', data={
+        'holding_id': holding_id, 'valuation_date': f'{YEAR}-10-01', 'total_value': '1150',
+    })
+    holding = db.execute('SELECT * FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()
+    with ft.app.test_request_context():
+        connection = ft.get_db()
+        ft.import_mintos_statement(connection, user_id, holding, {
+            'deposits': [{'id_transaction': 'mintos_d1', 'amount': Decimal('100.00'), 'date': f'{YEAR}-08-15'}],
+            'current_total_value': Decimal('1080.00'),
+            'statement_end_date': f'{YEAR}-09-01',
+        })
+        connection.commit()
+    row = db.execute('SELECT avg_cost, current_price FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()
+    assert (row['avg_cost'], row['current_price']) == (pytest.approx(1100), pytest.approx(1150))
+
+
 def test_dashboard_totals_ignore_accounts_kept_off_the_dashboard(app, db, user_id):
     shown = make_investment_account(db, user_id, name='Shown')
     hidden = make_investment_account(db, user_id, name='Hidden')
@@ -93,6 +112,27 @@ def test_dashboard_totals_ignore_accounts_kept_off_the_dashboard(app, db, user_i
         data = ft.build_investment_dashboard_data(ft.get_db(), user_id, 'EUR')
     assert data['realized_gain'] == pytest.approx(10)
     assert data['dividend_ytd'] == pytest.approx(10)
+
+    # An account turned into another type keeps its flag, but leaves the dashboard.
+    db.execute("UPDATE accounts SET account_type = 'savings' WHERE id = ?", (shown,))
+    db.commit()
+    with app.test_request_context():
+        data = ft.build_investment_dashboard_data(ft.get_db(), user_id, 'EUR')
+    assert (data['realized_gain'], data['dividend_ytd']) == (0, 0)
+
+
+def test_a_back_dated_reinvest_keeps_a_newer_reinvest_price(client, db, user_id):
+    client.get('/dashboard')
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'ETF', 10, 90, 90, currency='EUR')
+    for date, price in ((f'{YEAR}-06-01', '110'), (f'{YEAR}-03-01', '95')):
+        client.post('/investments/operations/add', data={
+            'account_id': account_id, 'holding_id': holding_id, 'operation_type': 'dividend',
+            'is_reinvested': 'on', 'quantity': '0', 'price_per_unit': price, 'amount': '10', 'currency': 'EUR',
+            'operation_date': date,
+        })
+    price = db.execute('SELECT current_price FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()[0]
+    assert price == pytest.approx(110)
 
 
 def test_fixed_income_evolution_uses_current_position(client, db, user_id):
