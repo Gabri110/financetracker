@@ -10,7 +10,6 @@ import hashlib
 import threading
 import time
 import traceback
-import filecmp
 import shutil
 import zipfile
 import importlib
@@ -5045,8 +5044,8 @@ def bank_folder_file_check(folder):
 def store_checked_upload(upload, folder, filename, check):
     """Save an uploaded statement into `folder` only once `check(path)` reads it:
     a broken file left there would make every later import of that source fail.
-    A different file with the same name is kept and the upload gets a _2 suffix
-    (an identical one is not stored twice). Returns the stored name; raises
+    Like before, a same-name upload replaces the earlier file, which is how a
+    corrected re-export fixes a broken one. Returns the stored name; raises
     ValueError when the file can't be read."""
     os.makedirs(folder, exist_ok=True)
     # A subfolder (skipped by the file listings) keeps the real name, which
@@ -5060,15 +5059,8 @@ def store_checked_upload(upload, folder, filename, check):
             check(staged)
         except Exception as exc:
             raise ValueError(f'Could not read {filename}: {exc}. The file was not added.') from None
-        stem, extension = os.path.splitext(filename)
-        name, suffix = filename, 1
-        while os.path.exists(os.path.join(folder, name)):
-            if filecmp.cmp(os.path.join(folder, name), staged, shallow=False):
-                return name
-            suffix += 1
-            name = f'{stem}_{suffix}{extension}'
-        os.replace(staged, os.path.join(folder, name))
-        return name
+        os.replace(staged, os.path.join(folder, filename))
+        return filename
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 

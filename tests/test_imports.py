@@ -386,14 +386,17 @@ def test_a_broken_mobility_file_is_refused_from_the_restaurant_card(client, monk
     assert edenred_folder_entries() == []
 
 
-def test_same_name_uploads_keep_a_different_file_and_skip_an_identical_one(client, tmp_path):
-    first = edenred_xlsx(tmp_path, 12.5)
-    upload_to_sync(client, first)
-    upload_to_sync(client, first)
-    assert edenred_folder_entries() == [EDENRED_UPLOAD_NAME]
+def test_a_corrected_same_name_upload_replaces_a_broken_file(client, db, user_id, tmp_path):
+    account_id = make_account(db, user_id, 'Edenred')
+    ft.set_user_setting(db, user_id, 'bank_import.edenred_restaurant', {'account_id': account_id})
+    db.commit()
+    folder = ft.BANK_IMPORT_SOURCES['edenred_restaurant']['folder']
+    with open(os.path.join(folder, EDENRED_UPLOAD_NAME), 'wb') as handle:
+        handle.write(b'truncated')  # left by an older version that saved uploads unchecked
 
-    upload_to_sync(client, edenred_xlsx(tmp_path, 20))
-    assert edenred_folder_entries() == [EDENRED_UPLOAD_NAME, EDENRED_UPLOAD_NAME.replace('.xlsx', '_2.xlsx')]
+    page = upload_to_sync(client, edenred_xlsx(tmp_path, 12.5))
+    assert 'Edenred Restaurante: imported 1 new' in page
+    assert edenred_folder_entries() == [EDENRED_UPLOAD_NAME]
 
 
 def test_bank_import_preview_does_not_keep_a_broken_upload(client):
