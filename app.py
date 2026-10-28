@@ -1359,11 +1359,11 @@ def csv_text_to_dict_rows(csv_text):
     reader = csv.DictReader(io.StringIO(csv_text), delimiter=delimiter)
     rows = []
     for row in reader:
-        # Fields beyond the header land under None. Empty ones are trailing separators
-        # (Excel); text there means an unquoted delimiter shifted every later column,
-        # which would import wrong values (even create accounts named after them).
-        extra = row.pop(None, None)
-        if extra and any((value or '').strip() for value in extra):
+        # A row longer than its header (the extra fields land under None) means an
+        # unquoted delimiter shifted every later column, even when the field pushed
+        # out is empty; importing it would book wrong values and create accounts named
+        # after them. Spreadsheets that pad rows pad the header too ('' columns).
+        if row.pop(None, None) is not None:
             raise ValueError(
                 f'line {reader.line_num} has more fields than the header (an unquoted "{delimiter}"?)'
             )
@@ -6976,6 +6976,14 @@ def import_rules_csv():
     return redirect(url_for('import_csv'))
 
 
+def backup_member_rows(package, name):
+    """Rows of one CSV in a backup ZIP; errors name the file, since every member has a line 4."""
+    try:
+        return csv_text_to_dict_rows(decode_uploaded_text(package.read(name)))
+    except (ValueError, csv.Error) as exc:
+        raise ValueError(f'{name}: {exc}') from None
+
+
 def check_backup_zip_limits(package):
     """Uncompressed-size limits: per member, in total, and no duplicate names
     (a repeated name would be read again and again past the per-member check)."""
@@ -7016,16 +7024,16 @@ def import_full_package():
             check_backup_zip_limits(package)
 
             if 'accounts.csv' in package.namelist():
-                account_rows = csv_text_to_dict_rows(decode_uploaded_text(package.read('accounts.csv')))
+                account_rows = backup_member_rows(package, 'accounts.csv')
             if 'categories.csv' in package.namelist():
-                category_rows = csv_text_to_dict_rows(decode_uploaded_text(package.read('categories.csv')))
+                category_rows = backup_member_rows(package, 'categories.csv')
             if 'rules.csv' in package.namelist():
-                rule_rows = csv_text_to_dict_rows(decode_uploaded_text(package.read('rules.csv')))
+                rule_rows = backup_member_rows(package, 'rules.csv')
 
             for name in package.namelist():
                 lower_name = name.lower()
                 if lower_name.startswith('transactions') and lower_name.endswith('.csv'):
-                    transaction_rows.extend(csv_text_to_dict_rows(decode_uploaded_text(package.read(name))))
+                    transaction_rows.extend(backup_member_rows(package, name))
 
         elif filename.endswith('.xlsx'):
             raw = file.read()

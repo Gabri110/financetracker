@@ -311,7 +311,7 @@ def test_full_backup_with_colliding_account_names_round_trips(client, app, db, u
 
 
 def test_category_and_rule_csv_saved_by_excel_import(client, db, user_id):
-    categories = '﻿NAME,CATEGORY_TYPE,ICON,COLOR\nPets,expense,,#123456\nGym,expense,,#654321,,\n'
+    categories = '﻿NAME,CATEGORY_TYPE,ICON,COLOR,,\nPets,expense,,#123456,,\nGym,expense,,#654321,,\n'
     client.post('/import/categories', data={'categories_file': (io.BytesIO(categories.encode('utf-8')), 'c.csv')},
                 content_type='multipart/form-data')
     names = {row['name'] for row in db.execute('SELECT name FROM categories WHERE user_id = ?', (user_id,))}
@@ -341,9 +341,21 @@ def test_a_restore_with_a_shifted_row_is_refused_and_writes_nothing(client, app,
     other = register_second_user(app, monkeypatch)
     page = restore(other, edited.getvalue())
     assert page.status_code == 302
+    with other.session_transaction() as sess:
+        [(_, message)] = sess['_flashes']
+    assert 'transactions_' in message and 'more fields than the header' in message
     other_id = db.execute("SELECT id FROM users WHERE username = 'b'").fetchone()['id']
     assert db.execute('SELECT COUNT(*) FROM accounts WHERE user_id = ?', (other_id,)).fetchone()[0] == 0
     assert db.execute('SELECT COUNT(*) FROM transactions WHERE user_id = ?', (other_id,)).fetchone()[0] == 0
+
+
+def test_a_shifted_row_whose_last_field_was_empty_is_refused_too():
+    text = 'A,B,C\n1,2,\n3,x,y,\n'  # the second row's comma pushed an empty C out
+    with pytest.raises(ValueError, match='line 3'):
+        ft.csv_text_to_dict_rows(text)
+    assert ft.csv_text_to_dict_rows('A,B,C,,\n1,2,3,,\n4,5,\n') == [  # padded by a spreadsheet
+        {'A': '1', 'B': '2', 'C': '3', '': ''}, {'A': '4', 'B': '5', 'C': '', '': ''},
+    ]
 
 
 def test_zip_backup_resaved_with_a_bom_restores(client, app, db, user_id, monkeypatch):
