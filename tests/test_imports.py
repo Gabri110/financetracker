@@ -86,8 +86,8 @@ OPEN_BANKING_IBAN_B = 'ES2200000000000000000002'
 def open_banking_rows(entries, accounts):
     """Parsed Enable Banking rows for (iban, ref, amount) entries, mapped to app accounts by IBAN."""
     text = sync_connectors.rows_to_csv_text(sync_connectors.OPEN_BANKING_CSV_FIELDS, [
-        {'account_key': iban, 'id': ref, 'booking_date': '2026-03-02', 'amount': amount, 'currency': 'EUR',
-         'description': f'Entry {ref}', 'payee': '', 'status': 'BOOK'}
+        {'account_key': iban, 'account_iban': iban, 'id': ref, 'booking_date': '2026-03-02', 'amount': amount,
+         'currency': 'EUR', 'description': f'Entry {ref}', 'payee': '', 'status': 'BOOK'}
         for iban, ref, amount in entries
     ])
     return [{**row, 'account_id': accounts[row['mapping_key']]}
@@ -112,10 +112,10 @@ def test_a_renewed_consent_does_not_duplicate_an_account_without_iban(app, db, u
     entry = {'entry_reference': 'c1', 'transaction_amount': {'amount': '9.99', 'currency': 'EUR'},
              'credit_debit_indicator': 'DBIT', 'booking_date': '2026-03-02', 'status': 'BOOK'}
 
-    def sync_once(session_uid):
+    def sync_once(session_uid, identification_hash):
         client = object.__new__(sync_connectors.EnableBankingClient)
         monkeypatch.setattr(client, '_request', lambda *a, **k: {'session_id': 's', 'accounts': [
-            {'uid': session_uid, 'identification_hash': 'stable-hash', 'currency': 'EUR'}]}, raising=False)
+            {'uid': session_uid, 'identification_hash': identification_hash, 'currency': 'EUR'}]}, raising=False)
         [account] = client.create_session('code')['accounts']  # a card: no IBAN
         text = sync_connectors.rows_to_csv_text(
             sync_connectors.OPEN_BANKING_CSV_FIELDS,
@@ -124,9 +124,18 @@ def test_a_renewed_consent_does_not_duplicate_an_account_without_iban(app, db, u
         rows = [{**row, 'account_id': card} for row in ft.parse_open_banking_csv(text, 'bki')['rows']]
         return ft.upsert_bank_transactions(db, user_id, rows)
 
-    assert sync_once('uid-first-consent')[:2] == (1, 0)
-    assert sync_once('uid-after-renewal')[:2] == (0, 1)
+    assert sync_once('uid-first-consent', None)[:2] == (1, 0)  # a consent saved before identification_hash
+    assert sync_once('uid-after-renewal', 'stable-hash')[:2] == (0, 1)
+    assert sync_once('uid-next-renewal', 'stable-hash')[:2] == (0, 1)
     assert db.execute('SELECT COUNT(*) FROM transactions').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('account_key, hashed', [(OPEN_BANKING_IBAN_A, True), ('uid-a', False)])
+def test_open_banking_files_from_before_the_iban_column(account_key, hashed):
+    text = 'account_key,account_uid,id,booking_date,value_date,amount,currency,description,payee,status\n' \
+           f'{account_key},uid-a,r1,2026-03-02,,-5.00,EUR,Coffee,,BOOK\n'
+    [row] = ft.parse_open_banking_csv(text, 'bki')['rows']
+    assert row['id_transaction'] == (ft.open_banking_id('bki', account_key, 'r1') if hashed else 'bki_r1')
 
 
 def test_open_banking_legacy_ids_migrate_only_within_their_account(app, db, user_id):

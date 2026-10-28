@@ -495,7 +495,7 @@ ENABLE_BANKING_MAX_CONSENT_DAYS = 180
 ENABLE_BANKING_MAX_PAGES = 500
 OPEN_BANKING_CSV_FIELDS = [
     'account_key', 'account_uid', 'id', 'booking_date', 'value_date', 'amount', 'currency',
-    'description', 'payee', 'status',
+    'description', 'payee', 'status', 'account_iban',
 ]
 
 
@@ -628,10 +628,9 @@ class EnableBankingClient:
 
 
 def open_banking_account_key(account):
-    """Key of a consented bank account for the Bank Import mapping and the
-    transaction ids: the IBAN, else Enable Banking's identification_hash, which
-    stays the same when the consent is renewed (the uid doesn't, so ids built on it
-    would duplicate every transaction after a reconnect)."""
+    """Key of a consented bank account for the Bank Import mapping: the IBAN, else
+    Enable Banking's identification_hash, which stays the same when the consent is
+    renewed (the uid doesn't, so the account would need mapping again)."""
     return account['iban'] or account.get('identification_hash') or account['uid']
 
 
@@ -655,6 +654,7 @@ def open_banking_transactions_to_rows(account, transactions):
         rows.append({
             'account_key': open_banking_account_key(account),
             'account_uid': account['uid'],
+            'account_iban': account['iban'],
             'id': t.get('entry_reference') or t.get('transaction_id') or '',
             'booking_date': t.get('booking_date') or t.get('value_date') or t.get('transaction_date') or '',
             'value_date': t.get('value_date') or '',

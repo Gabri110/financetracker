@@ -4382,6 +4382,9 @@ def parse_myinvestor_csv(csv_text):
     return {'rows': rows, 'investment_rows': [], 'skipped': dict(skipped)}
 
 
+IBAN_RE = re.compile(r'[A-Z]{2}\d{2}[A-Z0-9]{10,30}')
+
+
 def open_banking_id(id_prefix, account_key, bank_id):
     """External id of an Enable Banking entry. entry_reference is only unique per
     bank account, so the id carries a short hash of the account (not the IBAN
@@ -4415,11 +4418,19 @@ def parse_open_banking_csv(csv_text, id_prefix):
         payee = (row.get('payee') or '').strip()
         bank_id = (row.get('id') or '').strip()
         legacy_id = None
-        if bank_id:
+        # Files written before the account_iban column (None here) keyed accounts by
+        # IBAN or uid; an empty value is an account without IBAN.
+        account_iban = row.get('account_iban')
+        has_iban = bool(account_iban.strip()) if account_iban is not None else bool(IBAN_RE.fullmatch(account_key))
+        if bank_id and has_iban:
             id_transaction = open_banking_id(id_prefix, account_key, bank_id)
             # Rows imported before ids carried the account; matched only within
             # the same account, so another account's equal reference never moves it.
             legacy_id = f'{id_prefix}_{bank_id}'
+        elif bank_id:
+            # No IBAN (a card): its key can change when the consent is renewed, so
+            # the id stays account-independent, as before.
+            id_transaction = f'{id_prefix}_{bank_id}'
         else:
             # Some Redsys banks send no entry reference: hash the content.
             key = (account_key, date, str(amount), description, payee)
@@ -4429,7 +4440,7 @@ def parse_open_banking_csv(csv_text, id_prefix):
         rows.append({
             'id_transaction': id_transaction,
             'legacy_id': legacy_id,
-            'legacy_same_account': True,
+            'legacy_same_account': bool(legacy_id),
             'date': date,
             'amount': amount,
             'transaction_type': 'income' if amount >= 0 else 'expense',
