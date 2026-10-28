@@ -83,6 +83,19 @@ def test_a_category_name_like_the_label_does_not_override_it(app, db, user_id):
     assert db.execute('SELECT transaction_type FROM transactions').fetchone()[0] == 'transfer'
 
 
+def test_csv_import_keeps_an_explicit_type_and_your_own_category(client, db, user_id):
+    account_id = make_account(db, user_id)
+    db.execute("INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Ahorros', 'expense')", (user_id,))
+    db.commit()
+    upload_csv(client, account_id,
+               'DATE;AMOUNT;CATEGORY;DESCRIPTION;PAYEE;TRANSACTION_TYPE\n'
+               '01/02/2026;-50;Ahorros;Piggy bank;;expense\n'
+               '02/02/2026;-60;Ahorros;Piggy bank;;\n'
+               '03/02/2026;-70;transferencia;Move;;\n')
+    rows = [tuple(r) for r in db.execute('SELECT amount, transaction_type FROM transactions ORDER BY date')]
+    assert rows == [(50.0, 'expense'), (60.0, 'expense'), (-70.0, 'transfer')]
+
+
 def test_csv_import_expense_rule_beats_a_transfer_like_category(client, db, user_id):
     account_id = make_account(db, user_id)
     add_rule(db, user_id, 'landlord', 'Housing', match_field='payee')

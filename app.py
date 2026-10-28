@@ -6656,7 +6656,8 @@ def import_csv():
             payee = cell('PAYEE')
             category_csv = cell('CATEGORY')
             trans_type = cell('TRANSACTION_TYPE').lower()
-            if trans_type not in ('income', 'expense', 'transfer'):
+            explicit_type = trans_type in ('income', 'expense', 'transfer')
+            if not explicit_type:
                 trans_type = 'income' if amount >= 0 else 'expense'
 
             found_category_id, by_rule = match_import_category(
@@ -6664,10 +6665,16 @@ def import_csv():
             )
             matched_category_id = found_category_id or default_category_id
             matched_category = categories_by_id.get(matched_category_id)
-            # Transfer categories should be imported as transfer regardless of amount sign;
-            # a transfer-like CATEGORY text unless a user rule matched.
+            # This app's own CSV export is accepted here: its CATEGORY is one of your
+            # categories (say an expense category "Ahorros") and its TRANSACTION_TYPE is
+            # explicit, so the transfer-like-name guess only applies to other files.
+            own_category = any(
+                cat['name'].strip().lower() == category_csv.strip().lower() and cat['category_type'] != 'transfer'
+                for cat in categories
+            )
+            # Transfer categories should be imported as transfer regardless of amount sign.
             if (matched_category and matched_category['category_type'] == 'transfer') or (
-                not by_rule and is_transfer_like_category(category_csv)
+                not by_rule and not explicit_type and not own_category and is_transfer_like_category(category_csv)
             ):
                 trans_type = 'transfer'
 
