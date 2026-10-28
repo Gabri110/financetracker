@@ -148,6 +148,20 @@ def test_deleting_the_old_account_keeps_a_moved_holdings_history(client, db, use
     assert [tuple(r) for r in db.execute('SELECT account_id, amount FROM investment_operations')] == [(new_broker, 20)]
 
 
+def test_deleting_the_account_a_holding_moved_into_deletes_its_history(client, db, user_id):
+    old_broker = make_investment_account(db, user_id, name='Old broker')
+    new_broker = make_investment_account(db, user_id, name='New broker')
+    holding_id = make_holding(db, user_id, old_broker, 'ETF', 1, 100, 100)
+    add_operation(db, user_id, old_broker, holding_id, 'dividend', 20, f'{YEAR}-01-15')
+    db.execute('UPDATE investment_holdings SET account_id = ? WHERE id = ?', (new_broker, holding_id))
+    db.commit()
+
+    client.post(f'/accounts/{new_broker}/delete')
+
+    assert db.execute('SELECT COUNT(*) FROM investment_operations').fetchone()[0] == 0
+    assert db.execute('SELECT COUNT(*) FROM investment_holdings').fetchone()[0] == 0
+
+
 def test_a_back_dated_manual_mintos_deposit_is_not_added_to_a_newer_value(client, db, user_id):
     account_id = make_investment_account(db, user_id)
     holding_id = make_holding(db, user_id, account_id, 'Mintos Lending', 1, 1000, 1000)
