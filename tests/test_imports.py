@@ -291,7 +291,7 @@ def test_full_backup_with_colliding_account_names_round_trips(client, app, db, u
 
 
 def test_category_and_rule_csv_saved_by_excel_import(client, db, user_id):
-    categories = '﻿NAME,CATEGORY_TYPE,ICON,COLOR\nPets,expense,,#123456\nGym,expense,,#654321,stray\n'
+    categories = '﻿NAME,CATEGORY_TYPE,ICON,COLOR\nPets,expense,,#123456\nGym,expense,,#654321,,\n'
     client.post('/import/categories', data={'categories_file': (io.BytesIO(categories.encode('utf-8')), 'c.csv')},
                 content_type='multipart/form-data')
     names = {row['name'] for row in db.execute('SELECT name FROM categories WHERE user_id = ?', (user_id,))}
@@ -302,6 +302,28 @@ def test_category_and_rule_csv_saved_by_excel_import(client, db, user_id):
                 content_type='multipart/form-data')
     assert db.execute("SELECT COUNT(*) FROM category_rules WHERE user_id = ? AND pattern = 'vet'",
                       (user_id,)).fetchone()[0] == 1
+
+
+def test_a_restore_with_a_shifted_row_is_refused_and_writes_nothing(client, app, db, user_id, monkeypatch):
+    seed_backup_data(client, db, user_id)
+    original = zipfile.ZipFile(io.BytesIO(client.get('/export/full.zip').data))
+    edited = io.BytesIO()
+    with zipfile.ZipFile(edited, 'w') as archive:
+        for name in original.namelist():
+            data = original.read(name)
+            if name.startswith('transactions_'):
+                header = data.decode('utf-8').splitlines()[0]
+                columns = len(next(csv.reader([header])))
+                # An unquoted comma in a hand-edited description: one field too many.
+                data += (','.join(['manual_x', '2026-01-11', '-7.00', '', 'Lunch', ' with Ana'] + ['x'] * (columns - 5)) + '\n').encode()
+            archive.writestr(name, data)
+
+    other = register_second_user(app, monkeypatch)
+    page = restore(other, edited.getvalue())
+    assert page.status_code == 302
+    other_id = db.execute("SELECT id FROM users WHERE username = 'b'").fetchone()['id']
+    assert db.execute('SELECT COUNT(*) FROM accounts WHERE user_id = ?', (other_id,)).fetchone()[0] == 0
+    assert db.execute('SELECT COUNT(*) FROM transactions WHERE user_id = ?', (other_id,)).fetchone()[0] == 0
 
 
 def test_zip_backup_resaved_with_a_bom_restores(client, app, db, user_id, monkeypatch):

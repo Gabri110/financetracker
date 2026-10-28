@@ -1348,10 +1348,16 @@ def csv_text_to_dict_rows(csv_text):
     reader = csv.DictReader(io.StringIO(csv_text), delimiter=delimiter)
     rows = []
     for row in reader:
+        # Fields beyond the header land under None. Empty ones are trailing separators
+        # (Excel); text there means an unquoted delimiter shifted every later column,
+        # which would import wrong values (even create accounts named after them).
+        extra = row.pop(None, None)
+        if extra and any((value or '').strip() for value in extra):
+            raise ValueError(
+                f'line {reader.line_num} has more fields than the header (an unquoted "{delimiter}"?)'
+            )
         normalized = {
             str(k).strip().upper(): spreadsheet_unescape((v or '').strip()) for k, v in row.items()
-            # Fields beyond the header land under None as a list (a stray comma).
-            if k is not None
         }
         if any(value for value in normalized.values()):
             rows.append(normalized)
