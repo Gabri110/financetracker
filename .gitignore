@@ -4,7 +4,8 @@ finance.db
 *.db-wal
 *.db-shm
 *.db-journal
-*.db.bak*
+*.db.*
+*.db~
 *.sqlite*
 !desktop/src-tauri/resources/demo.db
 *.zip

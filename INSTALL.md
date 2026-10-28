@@ -94,10 +94,12 @@ do, so treat them like passwords:
   repository and readable only by you (`chmod 600 eb.pem`).
 - **Don't sync with `FLASK_DEBUG=1`**: the debugger shows a failing request's variables.
 
-To share your data (with an advisor, another app, or an AI assistant), use **Export → Full
-backup (.xlsx/.zip)**: accounts, categories, rules and transactions, no credentials.
-`/export/database` and `finance.db` hold everything, including your password hash, session token
-and settings (IBANs, the Enable Banking consent), so don't hand those out. Copies of this folder
+To share your data (with an advisor, another app, or an AI assistant), use the sidebar **Export**
+link, or on the **Import** page **Export Accounts & Transactions (ZIP + CSV)** or **(Excel)**:
+accounts, categories, rules and transactions, no credentials. Not **Complete Backup (database
+file)** or Options → **Download database backup**: that file (like `finance.db` itself) holds
+everything, including your password hash, session token and settings (IBANs, the Enable Banking
+consent), so don't hand it out. Copies of this folder
 travel too: iCloud Drive ("Desktop & Documents") and Time Machine back up `finance.db`, the
 statements in `data/raw/` and any key you keep here, so use an encrypted backup disk.
 
