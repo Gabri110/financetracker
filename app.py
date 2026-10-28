@@ -27,6 +27,7 @@ from flask import has_app_context, session
 import sync_connectors
 from sync_connectors import SyncError
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
@@ -2557,11 +2558,22 @@ def registration_open():
 
 
 def safe_next_url(target):
-    """Only allow same-site relative redirects after login."""
+    """Only allow same-site relative redirects after login, to a page that answers
+    GET and is not a whole-data download: flask-login also records POST-only
+    targets (a Delete button hit with an expired session), and a link from another
+    site must not turn signing in into a /export/database download."""
     if not target or not target.startswith('/') or target.startswith('//') or '\\' in target:
         return None
     parts = urlsplit(target)
     if parts.scheme or parts.netloc:
+        return None
+    try:
+        # The literal path, as routed: percent-encoded or dot-segment spellings of
+        # an /export/ URL match no rule and are refused too.
+        rule, _ = app.url_map.bind('localhost').match(parts.path, method='GET', return_rule=True)
+    except HTTPException:  # NotFound, MethodNotAllowed, RequestRedirect
+        return None
+    if rule.rule.startswith(CROSS_SITE_BLOCKED_GET_PREFIXES):
         return None
     return target
 

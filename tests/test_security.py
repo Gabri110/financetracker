@@ -174,10 +174,26 @@ def test_login_returns_to_the_page_that_asked_for_it(app, client):
     assert response.headers['Location'] == '/transactions'
 
 
-def test_login_ignores_a_next_that_points_elsewhere(app):
-    visitor = app.test_client()
-    response = visitor.post('/login?next=//attacker.example/x', data={'username': 'tester', 'password': 'secret123'})
-    assert 'attacker' not in response.headers.get('Location', '')
+@pytest.mark.parametrize('target', [
+    '//attacker.example/x',
+    '/accounts/1/delete',      # POST-only: the browser would get a 405
+    '/export/database',        # a link from another site must not start the download
+    '/%65xport/database',
+    '/transactions/../export/database',
+    '/no-such-page',
+])
+def test_login_ignores_a_next_it_should_not_follow(app, client, target):
+    client.post('/logout')
+    response = client.post('/login', query_string={'next': target},
+                           data={'username': 'tester', 'password': 'secret123'})
+    assert response.headers['Location'] == '/dashboard'
+
+
+def test_login_keeps_a_next_with_a_query_string(app, client):
+    client.post('/logout')
+    response = client.post('/login', query_string={'next': '/transactions?page=2'},
+                           data={'username': 'tester', 'password': 'secret123'})
+    assert response.headers['Location'] == '/transactions?page=2'
 
 
 def test_login_is_throttled_after_repeated_failures(app, client):
