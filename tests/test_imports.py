@@ -96,6 +96,31 @@ def test_csv_import_keeps_an_explicit_type_and_your_own_category(client, db, use
     assert rows == [(50.0, 'expense'), (60.0, 'expense'), (-70.0, 'transfer')]
 
 
+def test_csv_import_explicit_type_beats_a_transfer_category(client, db, user_id):
+    account_id = make_account(db, user_id)
+    upload_csv(client, account_id,
+               'DATE;AMOUNT;CATEGORY;DESCRIPTION;PAYEE;TRANSACTION_TYPE\n01/02/2026;-40;Transfer;dinner share;Ana;expense\n')
+    assert tuple(db.execute('SELECT amount, transaction_type FROM transactions').fetchone()) == (40.0, 'expense')
+
+
+def test_csv_import_skips_a_shifted_row(client, db, user_id):
+    account_id = make_account(db, user_id)
+    upload_csv(client, account_id,
+               'DATE,AMOUNT,CATEGORY,DESCRIPTION,PAYEE\n'
+               '01/02/2026,-5,,Coffee,Bar\n'
+               '02/02/2026,-1,50,Groceries,Coffee,Bar\n')
+    with client.session_transaction() as sess:
+        messages = [message for _, message in sess['_flashes']]
+    assert any(message.startswith('Row 3: more fields than the header') for message in messages)
+    assert [tuple(r) for r in db.execute('SELECT amount, description FROM transactions')] == [(5.0, 'Coffee')]
+
+
+def test_csv_import_accepts_a_trailing_separator_on_every_row(client, db, user_id):
+    account_id = make_account(db, user_id)
+    upload_csv(client, account_id, 'DATE;AMOUNT;DESCRIPTION\n01/02/2026;-5;Coffee;\n02/02/2026;-6;Tea;\n')
+    assert db.execute('SELECT COUNT(*) FROM transactions').fetchone()[0] == 2
+
+
 def test_csv_import_expense_rule_beats_a_transfer_like_category(client, db, user_id):
     account_id = make_account(db, user_id)
     add_rule(db, user_id, 'landlord', 'Housing', match_field='payee')

@@ -6624,13 +6624,15 @@ def import_csv():
 
         try:
             content = decode_uploaded_text(file.read())
-            rows = list(csv.reader(io.StringIO(content), delimiter=detect_delimiter(content[:2000])))
+            delimiter = detect_delimiter(content[:2000])
+            rows = list(csv.reader(io.StringIO(content), delimiter=delimiter))
         except Exception as e:
             flash(f'Error reading CSV file: {e}', 'danger')
             return redirect(url_for('import_csv'))
 
         columns = CSV_IMPORT_POSITIONAL
         first_row_num = 1
+        max_fields = None
         if skip_first_row and rows:
             header = [col.strip().lstrip('﻿').upper() for col in rows[0]]
             if not {'DATE', 'AMOUNT'} <= set(header):
@@ -6641,8 +6643,15 @@ def import_csv():
                 )
                 return redirect(url_for('import_csv'))
             columns = {name: header.index(name) for name in CSV_IMPORT_COLUMNS if name in header}
+            header_len = len(rows[0])
             rows = rows[1:]
             first_row_num = 2
+            # A row longer than the header had an unquoted delimiter that shifted every
+            # later column. Many bank exports end each data row with a separator the
+            # header lacks, so one empty extra field is fine when most rows have it.
+            data_rows = [row for row in rows if any(value.strip() for value in row)]
+            padded = sum(1 for row in data_rows if len(row) == header_len + 1 and not row[header_len].strip())
+            max_fields = header_len + (1 if data_rows and padded * 2 > len(data_rows) else 0)
 
         set_user_setting(db, current_user.id, 'csv_import_account_id', account['id'])
         rules = load_category_rules(db, current_user.id)
@@ -6658,6 +6667,12 @@ def import_csv():
                 return spreadsheet_unescape(row[index].strip()) if index is not None and index < len(row) else ''
 
             if not any(value.strip() for value in row):
+                continue
+            if max_fields is not None and (
+                len(row) > max_fields or (len(row) > header_len and row[header_len].strip())
+            ):
+                errors.append(f'Row {row_num}: more fields than the header (an unquoted "{delimiter}"?)')
+                skipped_count += 1
                 continue
             try:
                 date_value = parse_import_date(cell('DATE'))
@@ -6687,9 +6702,12 @@ def import_csv():
                 cat['name'].strip().lower() == category_csv.strip().lower() and cat['category_type'] != 'transfer'
                 for cat in categories
             )
-            # Transfer categories should be imported as transfer regardless of amount sign.
-            if (matched_category and matched_category['category_type'] == 'transfer') or (
-                not by_rule and not explicit_type and not own_category and is_transfer_like_category(category_csv)
+            # Without a TRANSACTION_TYPE, a transfer category makes the row a transfer
+            # regardless of amount sign; an explicit type in the file always wins (an
+            # expense you filed under "Transfer" stays an expense).
+            if not explicit_type and (
+                (matched_category and matched_category['category_type'] == 'transfer')
+                or (not by_rule and not own_category and is_transfer_like_category(category_csv))
             ):
                 trans_type = 'transfer'
 
