@@ -647,6 +647,15 @@ def migrate_opening_balances_and_transfer_legs(db):
         db.execute('DELETE FROM transactions WHERE id = ?', (row['id'],))
 
 
+def migrate_clear_none_text(db):
+    """Edit forms rendered an empty (NULL) field as the text "None", and saving
+    stored it: payee and description as "None", ticker and ISIN upper-cased to "NONE"."""
+    db.execute("UPDATE investment_holdings SET isin = '' WHERE isin = 'NONE'")
+    db.execute("UPDATE investment_holdings SET ticker = '' WHERE ticker = 'NONE'")
+    db.execute("UPDATE transactions SET payee = '' WHERE payee = 'None'")
+    db.execute("UPDATE transactions SET description = '' WHERE description = 'None'")
+
+
 MIGRATIONS = [
     migrate_add_late_columns,
     migrate_add_indexes,
@@ -655,6 +664,7 @@ MIGRATIONS = [
     migrate_add_session_tokens,
     migrate_normalize_category_colors,
     migrate_opening_balances_and_transfer_legs,
+    migrate_clear_none_text,
 ]
 
 
