@@ -180,6 +180,10 @@ def test_login_returns_to_the_page_that_asked_for_it(app, client):
     '/export/database',        # a link from another site must not start the download
     '/%65xport/database',
     '/transactions/../export/database',
+    '/static/../export/database',
+    '/static/vendor/%2e%2e/%2E%2e/export/database',
+    '/transactions\r\nSet-Cookie: x=1',
+    '/\n/attacker.example/x',
     '/no-such-page',
 ])
 def test_login_ignores_a_next_it_should_not_follow(app, client, target):

@@ -19,7 +19,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from urllib.error import HTTPError
 from urllib import request as urllib_request
-from urllib.parse import quote_plus, parse_qs, urlsplit
+from urllib.parse import quote_plus, parse_qs, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 from flask import Flask, render_template, request, redirect, url_for, flash, g, jsonify, send_file, abort
@@ -2574,8 +2574,16 @@ def safe_next_url(target):
     site must not turn signing in into a /export/database download."""
     if not target or not target.startswith('/') or target.startswith('//') or '\\' in target:
         return None
+    # urlsplit silently drops tab/CR/LF (and the returned target would then break the
+    # Location header); flask-login's next never has whitespace or control characters.
+    if any(ord(char) <= 0x20 or ord(char) == 0x7f for char in target):
+        return None
     parts = urlsplit(target)
     if parts.scheme or parts.netloc:
+        return None
+    # Routing doesn't resolve dot segments but browsers do: /static/<path> would match
+    # /static/../export/database, which the browser then requests as /export/database.
+    if any(segment in ('.', '..') for segment in unquote(parts.path).split('/')):
         return None
     try:
         # The literal path, as routed: percent-encoded or dot-segment spellings of
