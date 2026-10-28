@@ -2878,6 +2878,15 @@ def delete_account_with_data(db, user_id, account_id):
     )]
     for holding_id in holding_ids:
         db.execute('DELETE FROM investment_valuations WHERE user_id = ? AND holding_id = ?', (user_id, holding_id))
+    # Operations of a holding that was moved to another account belong to it there
+    # (holdings moved before the edit form carried their operations along).
+    db.execute(
+        '''UPDATE investment_operations
+           SET account_id = (SELECT h.account_id FROM investment_holdings h WHERE h.id = investment_operations.holding_id)
+           WHERE user_id = ? AND account_id = ?
+             AND holding_id IN (SELECT id FROM investment_holdings WHERE user_id = ? AND account_id != ?)''',
+        (user_id, account_id, user_id, account_id),
+    )
     db.execute('DELETE FROM investment_operations WHERE user_id = ? AND account_id = ?', (user_id, account_id))
     db.execute('DELETE FROM investment_holdings WHERE user_id = ? AND account_id = ?', (user_id, account_id))
     # The other leg of a transfer stays (the money did move in that account), but
@@ -3239,6 +3248,12 @@ def edit_investment_holding(holding_id):
                 holding_id,
                 current_user.id,
             ),
+        )
+        # Its history moves with it: deleting the old (now empty) account deletes
+        # that account's operations, and the totals go by the holding's account.
+        db.execute(
+            'UPDATE investment_operations SET account_id = ? WHERE user_id = ? AND holding_id = ?',
+            (account_id, current_user.id, holding_id),
         )
         db.commit()
         flash('Holding updated successfully.', 'success')

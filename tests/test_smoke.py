@@ -54,7 +54,7 @@ def test_migration_clears_none_saved_by_the_old_forms(app, db, user_id):
         (user_id, investment_account),
     )
     db.commit()
-    db.execute(f'PRAGMA user_version = {len(ft.MIGRATIONS) - 1}')
+    db.execute(f'PRAGMA user_version = {ft.MIGRATIONS.index(ft.migrate_clear_none_text)}')
     ft.run_migrations(db)
     assert sorted(tuple(r) for r in db.execute('SELECT payee, description FROM transactions')) == [
         ('', ''), ('Nonesuch', 'ok'),
