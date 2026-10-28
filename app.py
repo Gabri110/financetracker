@@ -2386,14 +2386,16 @@ def build_investment_dashboard_data(db, user_id, base_currency):
 
     unrealized_gain = total_portfolio_value - invested_capital
 
-    # Same accounts as the holdings above: operations of accounts kept off the
-    # investment dashboard must not inflate its Realized and Dividends totals.
+    # Same accounts as the holdings above (an operation goes by its holding's current
+    # account, so a moved holding keeps its returns): operations of accounts kept off
+    # the investment dashboard must not inflate its Realized and Dividends totals.
     realized_gain = sum(
         convert_amount(db, row['realized_gain'] or 0, row['currency'], base_currency)
         for row in db.execute(
             '''SELECT o.realized_gain, o.currency
                FROM investment_operations o
-               JOIN accounts a ON a.id = o.account_id
+               LEFT JOIN investment_holdings h ON h.id = o.holding_id
+               JOIN accounts a ON a.id = COALESCE(h.account_id, o.account_id)
                WHERE o.user_id = ? AND o.operation_type = 'sell'
                  AND a.account_type = 'investment' AND COALESCE(a.is_investment_dashboard, 0) = 1''',
             (user_id,),
@@ -2405,7 +2407,8 @@ def build_investment_dashboard_data(db, user_id, base_currency):
     dividend_rows = db.execute(
         '''SELECT o.amount, o.currency, o.operation_date
            FROM investment_operations o
-           JOIN accounts a ON a.id = o.account_id
+           LEFT JOIN investment_holdings h ON h.id = o.holding_id
+           JOIN accounts a ON a.id = COALESCE(h.account_id, o.account_id)
            WHERE o.user_id = ? AND o.operation_type = 'dividend'
              AND a.account_type = 'investment' AND COALESCE(a.is_investment_dashboard, 0) = 1''',
         (user_id,),
@@ -3615,7 +3618,12 @@ def add_investment_operation():
             old_invested = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
             old_value = Decimal(str(holding['current_price'] or 0)).quantize(DECIMAL_MONEY_PLACES)
             new_invested = (old_invested + amount).quantize(DECIMAL_MONEY_PLACES)
-            new_value = (old_value + amount).quantize(DECIMAL_MONEY_PLACES)
+            # Same rule as import_mintos_statement: a deposit dated on or before the
+            # newest valuation is already inside that value.
+            latest = get_latest_valuation(db, current_user.id, holding['id'])
+            new_value = old_value
+            if operation_date > (latest['valuation_date'] if latest else ''):
+                new_value = (old_value + amount).quantize(DECIMAL_MONEY_PLACES)
 
             db.execute(
                 '''UPDATE investment_holdings

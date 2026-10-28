@@ -121,6 +121,34 @@ def test_dashboard_totals_ignore_accounts_kept_off_the_dashboard(app, db, user_i
     assert (data['realized_gain'], data['dividend_ytd']) == (0, 0)
 
 
+def test_a_moved_holding_keeps_its_returns_in_the_dashboard_totals(app, db, user_id):
+    old_broker = make_investment_account(db, user_id, name='Old broker')
+    new_broker = make_investment_account(db, user_id, name='New broker')
+    holding_id = make_holding(db, user_id, old_broker, 'ETF', 1, 100, 100)
+    add_operation(db, user_id, old_broker, holding_id, 'dividend', 20, f'{YEAR}-01-15')
+    db.execute('UPDATE investment_holdings SET account_id = ? WHERE id = ?', (new_broker, holding_id))
+    db.execute("UPDATE accounts SET account_type = 'savings' WHERE id = ?", (old_broker,))
+    db.commit()
+    with app.test_request_context():
+        data = ft.build_investment_dashboard_data(ft.get_db(), user_id, 'EUR')
+    assert data['dividend_ytd'] == pytest.approx(20)
+
+
+def test_a_back_dated_manual_mintos_deposit_is_not_added_to_a_newer_value(client, db, user_id):
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'Mintos Lending', 1, 1000, 1000)
+    client.post('/investments/evolution/add', data={
+        'holding_id': holding_id, 'valuation_date': f'{YEAR}-10-01', 'total_value': '1150',
+    })
+    for date in (f'{YEAR}-08-15', f'{YEAR}-10-05'):
+        client.post('/investments/operations/add', data={
+            'account_id': account_id, 'holding_id': holding_id, 'operation_type': 'deposit',
+            'amount': '100', 'currency': 'EUR', 'operation_date': date,
+        })
+    row = db.execute('SELECT avg_cost, current_price FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()
+    assert (row['avg_cost'], row['current_price']) == (pytest.approx(1200), pytest.approx(1250))
+
+
 def test_a_back_dated_reinvest_keeps_a_newer_reinvest_price(client, db, user_id):
     client.get('/dashboard')
     account_id = make_investment_account(db, user_id)
