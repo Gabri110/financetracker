@@ -107,6 +107,28 @@ def test_open_banking_entries_with_the_same_reference_in_two_accounts_are_both_k
     assert not any(OPEN_BANKING_IBAN_A in r[0] for r in db.execute('SELECT id_transaction FROM transactions'))
 
 
+def test_a_renewed_consent_does_not_duplicate_an_account_without_iban(app, db, user_id, monkeypatch):
+    card = make_account(db, user_id, 'Card', account_type='credit')
+    entry = {'entry_reference': 'c1', 'transaction_amount': {'amount': '9.99', 'currency': 'EUR'},
+             'credit_debit_indicator': 'DBIT', 'booking_date': '2026-03-02', 'status': 'BOOK'}
+
+    def sync_once(session_uid):
+        client = object.__new__(sync_connectors.EnableBankingClient)
+        monkeypatch.setattr(client, '_request', lambda *a, **k: {'session_id': 's', 'accounts': [
+            {'uid': session_uid, 'identification_hash': 'stable-hash', 'currency': 'EUR'}]}, raising=False)
+        [account] = client.create_session('code')['accounts']  # a card: no IBAN
+        text = sync_connectors.rows_to_csv_text(
+            sync_connectors.OPEN_BANKING_CSV_FIELDS,
+            sync_connectors.open_banking_transactions_to_rows(account, [entry]),
+        )
+        rows = [{**row, 'account_id': card} for row in ft.parse_open_banking_csv(text, 'bki')['rows']]
+        return ft.upsert_bank_transactions(db, user_id, rows)
+
+    assert sync_once('uid-first-consent')[:2] == (1, 0)
+    assert sync_once('uid-after-renewal')[:2] == (0, 1)
+    assert db.execute('SELECT COUNT(*) FROM transactions').fetchone()[0] == 1
+
+
 def test_open_banking_legacy_ids_migrate_only_within_their_account(app, db, user_id):
     main = make_account(db, user_id, 'Main')
     savings = make_account(db, user_id, 'Savings', account_type='savings')

@@ -591,6 +591,8 @@ class EnableBankingClient:
             accounts.append({
                 'uid': account.get('uid'),
                 'iban': iban,
+                # Same for this account in every session (uid changes with each consent).
+                'identification_hash': account.get('identification_hash') or '',
                 'name': account.get('name') or account.get('product') or '',
                 'currency': account.get('currency') or 'EUR',
             })
@@ -625,6 +627,14 @@ class EnableBankingClient:
             params = {'date_from': date_from.isoformat(), 'continuation_key': continuation_key}
 
 
+def open_banking_account_key(account):
+    """Key of a consented bank account for the Bank Import mapping and the
+    transaction ids: the IBAN, else Enable Banking's identification_hash, which
+    stays the same when the consent is renewed (the uid doesn't, so ids built on it
+    would duplicate every transaction after a reconnect)."""
+    return account['iban'] or account.get('identification_hash') or account['uid']
+
+
 def open_banking_transactions_to_rows(account, transactions):
     """Normalize Enable Banking transactions of one account to CSV rows."""
     rows = []
@@ -643,7 +653,7 @@ def open_banking_transactions_to_rows(account, transactions):
         if isinstance(remittance, str):
             remittance = [remittance]
         rows.append({
-            'account_key': account['iban'] or account['uid'],
+            'account_key': open_banking_account_key(account),
             'account_uid': account['uid'],
             'id': t.get('entry_reference') or t.get('transaction_id') or '',
             'booking_date': t.get('booking_date') or t.get('value_date') or t.get('transaction_date') or '',

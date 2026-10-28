@@ -6161,7 +6161,7 @@ def sync_open_banking(db, user_id, source):
         rows.extend(sync_connectors.open_banking_transactions_to_rows(account, transactions))
         balance = client.fetch_balance(account['uid'])
         balances.append({
-            'account_key': account['iban'] or account['uid'],
+            'account_key': sync_connectors.open_banking_account_key(account),
             'amount': balance.get('amount'),
             'currency': balance.get('currency') or account['currency'],
         })
