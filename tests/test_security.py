@@ -487,6 +487,19 @@ def test_revolut_redirect_is_not_followed(monkeypatch):
     assert calls[0]['allow_redirects'] is False
 
 
+class DroppedHTTPResponse(FakeHTTPResponse):
+    def iter_content(self, chunk_size):
+        yield b'{"transac'
+        raise sync_connectors.requests.exceptions.ChunkedEncodingError('Connection broken: credentials=SECRET')
+
+
+def test_a_connection_dropped_mid_body_is_a_sync_error(monkeypatch):
+    client, _ = stub_enable_banking(monkeypatch, DroppedHTTPResponse(200))
+    with pytest.raises(SyncError, match=r'request failed \(ChunkedEncodingError\)') as excinfo:
+        client.fetch_balance('uid')
+    assert 'SECRET' not in str(excinfo.value)
+
+
 def test_enable_banking_redirect_is_refused(monkeypatch):
     response = FakeHTTPResponse(307, b'')
     client, calls = stub_enable_banking(monkeypatch, response)
@@ -558,6 +571,24 @@ def test_sync_all_rolls_back_a_failed_step(monkeypatch, client, db, user_id):
     client.post('/sync/all', data={'curl': 'curl x'})
     assert flashed_messages(client) == ['Revolut: unexpected error (KeyError).', 'Trade Republic: ok.']
     assert db.execute("SELECT COUNT(*) FROM user_settings WHERE setting_key = 'half.written'").fetchone()[0] == 0
+
+
+def test_trade_republic_price_failure_keeps_the_import_messages(monkeypatch, client):
+    monkeypatch.setattr(sync_connectors, 'fetch_trade_republic_events', lambda since, cache_dir: [])
+    monkeypatch.setattr(sync_connectors, 'trade_republic_events_to_csv', lambda events: ('', {}))
+    monkeypatch.setattr(ft, 'check_trade_republic_ids', lambda *args: None)
+    monkeypatch.setattr(ft, 'save_sync_file', lambda *args: 'f.csv')
+    monkeypatch.setattr(ft, 'import_synced_source', lambda *args, **kwargs: [('Trade Republic: imported 2 new.', 'success')])
+
+    def portfolio():
+        raise sync_connectors.requests.exceptions.ConnectionError('token=SECRET')
+
+    monkeypatch.setattr(sync_connectors, 'fetch_trade_republic_portfolio', portfolio)
+    client.post('/sync/trade_republic')
+    assert flashed_messages(client) == [
+        'Trade Republic: imported 2 new.',
+        'Trade Republic: prices not updated: unexpected error (ConnectionError).',
+    ]
 
 
 def test_bank_connect_unexpected_error_is_a_message(monkeypatch, client):

@@ -45,10 +45,14 @@ def read_response_body(response, label):
         if 300 <= response.status_code < 400:
             raise SyncError(f'{label} answered with a redirect (HTTP {response.status_code}); nothing was fetched.')
         body = bytearray()
-        for chunk in response.iter_content(64 * 1024):
-            body += chunk
-            if len(body) > SYNC_MAX_RESPONSE_BYTES:
-                raise SyncError(f'{label} sent an unexpectedly large response; nothing was imported.')
+        try:
+            for chunk in response.iter_content(64 * 1024):
+                body += chunk
+                if len(body) > SYNC_MAX_RESPONSE_BYTES:
+                    raise SyncError(f'{label} sent an unexpectedly large response; nothing was imported.')
+        except requests.RequestException as exc:
+            # With stream=True a dropped connection surfaces here, not in requests.get.
+            raise SyncError(f'{label} request failed ({type(exc).__name__}).') from None
         return bytes(body)
     finally:
         response.close()

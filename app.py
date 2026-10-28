@@ -6035,11 +6035,12 @@ def sync_trade_republic(db, user_id):
         messages.append((f'Trade Republic: skipped events: {details}.', 'info'))
     try:
         positions = sync_connectors.fetch_trade_republic_portfolio()
-    except sync_connectors.SyncError as exc:
-        # The import above is already committed; prices just stay as they were.
-        messages.append((f'Trade Republic: prices not updated: {exc}', 'warning'))
-        return messages
-    messages += apply_trade_republic_portfolio(db, user_id, positions)
+        messages += apply_trade_republic_portfolio(db, user_id, positions)
+    except Exception as exc:
+        # The import above is already committed (keep its messages); prices just
+        # stay as they were. Anything but a SyncError is shown by type only.
+        db.rollback()
+        messages.append((sync_error_message('Trade Republic: prices not updated', exc), 'warning'))
     return messages
 
 
