@@ -101,6 +101,20 @@ investments dashboard.
   1 January is not captured without year-start snapshots).
 - Historical FX: one current rate per currency pair, so old months and cost bases are
   converted at today's rate.
+- A back-dated buy or reinvest still replaces a newer market or manual price when no later
+  trade exists (`trade_price_or_current` only compares trade dates). Fixing it needs a price
+  date on holdings (e.g. a `price_as_of` column set by every price writer).
+
+## 5. Open-banking ids for accounts without an IBAN  `TODO`
+
+Accounts with an IBAN get account-scoped ids (`open_banking_id`). Cards without one keep
+`prefix_reference`, because their key (uid, then `identification_hash` once a consent stores
+it) can change on renewal. Still open for those accounts:
+- Two IBAN-less accounts of one consent with the same entry_reference collide into one row.
+- Rows the bank sends without an entry_reference hash the account key into their synthetic
+  id, so they duplicate once when a pre-`identification_hash` consent is renewed.
+- A row imported before ids were account-scoped that sits in a different app account than its
+  IBAN maps to now is inserted again instead of moved, on the first import after upgrading.
 
 ---
 
