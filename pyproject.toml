@@ -1,0 +1,27 @@
+[project]
+name = "financetracker"
+version = "0.1.0"
+description = "Personal finance tracker: accounts, budgets, multi-currency, investments and bank imports"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "flask>=3.1.0",
+    "flask-login>=0.6.3",
+    "werkzeug>=3.0.6",
+    "gunicorn>=22.0.0",
+    "openpyxl>=3.1.0",
+    "python-dotenv>=1.0.0",
+    "requests>=2.31.0",
+    "PyJWT[crypto]>=2.8.0",
+    "pytr==0.4.10",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[tool.uv]
+# An app run from the checkout (`uv run python app.py`), not an installable package.
+package = false

@@ -34,10 +34,8 @@ A simple personal finance application in the spirit of Quicken and Microsoft Mon
 ### Local
 
 ```bash
-python -m venv .venv
-.venv\Scripts\activate          # macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-python app.py                   # http://localhost:8000
+uv sync --no-dev               # https://docs.astral.sh/uv/ ; installs the pinned Python too
+uv run python app.py           # http://localhost:8000
 ```
 
 The first account you register becomes the only one: registration closes after that unless you set `REGISTRATION_ENABLED=true`.
@@ -70,8 +68,8 @@ Everything is optional. Copy `.env.example` to `.env` (it is loaded automaticall
 financetracker/
 ├── app.py                 # The whole Flask application (routes, schema, migrations, importers)
 ├── sync_connectors.py     # Fetchers behind the Sync page (Revolut, Trade Republic, Enable Banking)
-├── requirements.txt       # Runtime dependencies
-├── requirements-dev.txt   # + pytest, ruff
+├── pyproject.toml         # Dependencies (+ a dev group: pytest, ruff)
+├── uv.lock                # Locked versions, used by uv, Docker and CI
 ├── tests/                 # pytest suite (synthetic fixtures only)
 ├── Dockerfile
 ├── docker-compose.yml
@@ -118,8 +116,8 @@ If a rate is missing, amounts in that currency are shown unconverted and a warni
 ## Development
 
 ```bash
-pip install -r requirements-dev.txt
-pytest
+uv sync          # includes the dev group
+uv run pytest
 ```
 
 Schema changes go in the `MIGRATIONS` list in `app.py` (tracked with `PRAGMA user_version`).

@@ -20,12 +20,15 @@ databases may still contain unused `email_inboxes` / `email_transactions` tables
 ## Running the web app
 
 ```bash
-uv venv && uv pip install -r requirements-dev.txt   # Python version pinned in .python-version
+uv sync               # .venv from uv.lock, dev group included; Python pinned in .python-version
 uv run python app.py   # http://localhost:8000 (FLASK_DEBUG=1 for the debugger)
 uv run pytest          # test suite
 ```
 
-Use `uv` for all Python work here (venv, installs, running); not bare `pip`/`python -m venv`.
+Use `uv` for all Python work here: it's a uv project (`pyproject.toml` + `uv.lock`, `package = false`).
+Add dependencies with `uv add <pkg>` (`uv add --dev` for tools) and commit the updated `uv.lock`; no
+`requirements*.txt`, bare `pip` or `python -m venv`. Docker (`uv sync --locked --no-dev`) and CI
+(`uv sync --locked`) install from the lock, so a stale lock fails the build.
 
 The SQLite DB is auto-created on first request via `init_db()`, which then runs the schema
 migrations. Default path is `finance.db` in the repo root (override with `DATABASE`). Register

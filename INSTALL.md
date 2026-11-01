@@ -4,15 +4,13 @@ FinanceTracker is built for one person on their own machine. The defaults (local
 
 ## Local
 
-**Requirements:** Python 3.11+
+**Requirements:** [uv](https://docs.astral.sh/uv/) (it installs the Python pinned in `.python-version`; any Python 3.11+ works)
 
 ```bash
 git clone https://github.com/Gabri110/financetracker.git
 cd financetracker
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-python app.py
+uv sync --no-dev
+uv run python app.py
 ```
 
 The app runs at `http://localhost:8000`. Register your account to get started; registration then closes. The SQLite database is created at `finance.db`, and a random session key at `instance/secret_key`.
@@ -57,7 +55,7 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
 - **Revolut** — no setup. Each time: log in at app.revolut.com, DevTools → Network, "See all"
   transactions, copy the `transactions/last` request as cURL and paste it on the Sync page.
 - **Trade Republic** — uses the unofficial [pytr](https://github.com/pytr-org/pytr). Once, in a
-  terminal inside the venv: `pytr login --v2 --store_credentials` (phone + PIN are stored by
+  terminal in the checkout: `uv run pytr login --v2 --store_credentials` (phone + PIN are stored by
   pytr in `~/.pytr`, not by this app). When the session expires, click "Log in" on the Sync page
   and approve the push in the Trade Republic app. With "create investments" ticked on Bank
   Import, buys, sells and dividends become investment operations; interest and Saveback rewards
@@ -146,8 +144,8 @@ To restore, stop the app and replace `finance.db` with the backup. Schema migrat
 
 ```bash
 git pull
-pip install -r requirements.txt
-python app.py        # or restart your service / `docker compose up -d --build`
+uv sync --no-dev
+uv run python app.py   # or restart your service / `docker compose up -d --build`
 ```
 
 Database migrations (tracked with `PRAGMA user_version`) run on first request after an update; back up `finance.db` first.
