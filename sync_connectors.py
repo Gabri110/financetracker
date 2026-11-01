@@ -288,9 +288,12 @@ TR_INBOUND_EVENTS = {
     'PAYMENT_INBOUND_SEPA_DIRECT_DEBIT', 'PAYMENT-SERVICE-IN-PAYMENT-DIRECT-DEBIT',
 }
 TR_OUTBOUND_EVENTS = {
-    'BANK_TRANSACTION_OUTGOING', 'OUTGOING_TRANSFER', 'OUTGOING_TRANSFER_DELEGATION', 'PAYMENT_OUTBOUND',
-    'JUNIOR_P2P_TRANSFER',
+    'BANK_TRANSACTION_OUTGOING', 'BANK_TRANSACTION_OUTGOING_SCHEDULED', 'OUTGOING_TRANSFER',
+    'OUTGOING_TRANSFER_DELEGATION', 'PAYMENT_OUTBOUND', 'JUNIOR_P2P_TRANSFER',
 }
+# Subtitles that are a status, not the counterparty (who is then the title,
+# e.g. a standing order: title = recipient, subtitle "Gesendet").
+TR_STATUS_SUBTITLES = {'Gesendet'}
 TR_INTEREST_EVENTS = {'INTEREST_PAYOUT', 'INTEREST_PAYOUT_CREATED'}
 TR_SAVEBACK_EVENTS = {'ACQUISITION_TRADE_PERK', 'BENEFITS_SAVEBACK_EXECUTION', 'SAVEBACK_AGGREGATE'}
 TR_TRADE_EVENTS = {
@@ -505,8 +508,9 @@ def trade_republic_events_to_csv(raw_events):
             rows.append({**base, 'category': 'CASH', 'type': 'TRANSFER_INBOUND', 'amount': value,
                          'counterparty_name': raw.get('subtitle') or ''})
         elif event_type in TR_OUTBOUND_EVENTS:
+            subtitle = raw.get('subtitle') or ''
             rows.append({**base, 'category': 'CASH', 'type': 'TRANSFER_OUTBOUND', 'amount': value,
-                         'counterparty_name': raw.get('subtitle') or ''})
+                         'counterparty_name': event.title if subtitle in TR_STATUS_SUBTITLES else subtitle})
         elif event_type in TR_INTEREST_EVENTS:
             rows.append({**base, 'category': 'CASH', 'type': 'INTEREST_PAYMENT', 'amount': value + abs(tax or 0)})
         elif event_type in TR_DIVIDEND_EVENTS:

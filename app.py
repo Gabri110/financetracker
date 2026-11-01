@@ -5511,6 +5511,18 @@ def import_tr_investment_ops(db, user_id, investment_account_id, investment_rows
         )
         holdings_created += created
 
+        if operation in TRADE_REPUBLIC_SWITCH_TYPES and holding and not created and db.execute(
+            r'''SELECT 1 FROM investment_operations
+                WHERE user_id = ? AND holding_id = ? AND operation_type = ?
+                  AND (id_transaction IS NULL OR id_transaction NOT LIKE 'tr\_%' ESCAPE '\')
+                  AND ABS(quantity - ?) <= 0.0001
+                  AND ABS(julianday(operation_date) - julianday(?)) <= 3''',
+            (user_id, holding['id'], 'sell' if operation == 'SWITCH_OUT' else 'buy', float(quantity), row['date']),
+        ).fetchone():
+            # Booked by hand before the sync knew switches: don't move the units twice.
+            ops_skipped += 1
+            continue
+
         if operation in ('BUY', 'SWITCH_IN'):
             if operation == 'BUY':
                 # The fee is part of what the units cost.

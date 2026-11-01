@@ -93,7 +93,8 @@ investments dashboard.
   (fees in the cost, fee + tax in realized gains), and the tax withheld on interest, Saveback and
   dividends is booked on the cash account as a separate expense. Fund switches inside TR
   (`INTERNAL_MUTUAL_FUND_SWITCH`) move units and cost basis from one fund to the other without a
-  cash row or realized gain. Still open: sells imported after the fact use today's average cost;
+  cash row or realized gain; a leg that matches a hand-booked sell/buy of the same holding and
+  quantity within 3 days is skipped (switches recorded manually before this existed). Still open: sells imported after the fact use today's average cost;
   a switch names its funds without ISINs, so a fund no fetched trade identifies is matched by
   name and only gets its ISIN from the next TR portfolio check.
 - Mintos: withdrawals and other unknown transaction types are skipped by `parse_mintos_xlsx`,

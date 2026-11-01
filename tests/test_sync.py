@@ -767,3 +767,55 @@ def test_sync_posts_reject_cross_site_requests(client, path):
 def test_sync_posts_accept_same_site_requests(client):
     response = client.post('/sync/all', headers={'Origin': 'http://localhost'})
     assert response.status_code == 302
+
+
+def test_trade_republic_fund_switch_booked_by_hand_is_not_applied_again(db, user_id):
+    settings = tr_investment_settings(db, user_id)
+    rows = list(csv.DictReader(io.StringIO(tr_switch_csv())))[:2]  # the two purchases
+    write_source_file('trade_republic', '2026_10_01_pytr.csv',
+                      sync_connectors.rows_to_csv_text(sync_connectors.TRADE_REPUBLIC_CSV_FIELDS, rows))
+    import_with_settings(db, user_id, 'trade_republic', settings)
+
+    # The switch, recorded manually (no id) a day off, before the sync handled switches.
+    holdings = {row['isin']: row['id'] for row in db.execute('SELECT * FROM investment_holdings')}
+    for isin, op_type, quantity, day, new_quantity in (
+        (SP500_ISIN, 'sell', 60, '2026-10-04', 40), (WORLD_ISIN, 'buy', 240, '2026-10-05', 260),
+    ):
+        db.execute(
+            '''INSERT INTO investment_operations (user_id, account_id, holding_id, operation_type, quantity,
+                   price_per_unit, amount, currency, operation_date)
+               VALUES (?, ?, ?, ?, ?, 2, 480, 'EUR', ?)''',
+            (user_id, settings['investment_account_id'], holdings[isin], op_type, quantity, day),
+        )
+        db.execute('UPDATE investment_holdings SET quantity = ? WHERE id = ?', (new_quantity, holdings[isin]))
+    db.commit()
+
+    write_source_file('trade_republic', '2026_10_10_pytr.csv', sync_connectors.rows_to_csv_text(
+        sync_connectors.TRADE_REPUBLIC_CSV_FIELDS, [
+            {**rows[0], 'id_transaction': 'sw_from', 'date': '2026-10-05', 'type': 'SWITCH_OUT', 'amount': '0',
+             'symbol': '', 'shares': '60', 'price': '8', 'fee': ''},
+            {**rows[1], 'id_transaction': 'sw_to', 'date': '2026-10-05', 'type': 'SWITCH_IN', 'amount': '0',
+             'shares': '240.000000', 'price': '2'},
+        ]))
+    result = import_with_settings(db, user_id, 'trade_republic', settings)
+    assert (result['ops_created'], result['ops_unapplied']) == (0, 0)
+    assert db.execute("SELECT COUNT(*) FROM investment_operations WHERE id_transaction LIKE 'tr_sw%'").fetchone()[0] == 0
+    assert [row[0] for row in db.execute('SELECT quantity FROM investment_holdings ORDER BY id')] == [40.0, 260.0]
+
+
+def test_trade_republic_standing_order_is_an_outgoing_transfer():
+    event = tr_raw_event('so1', 5, 'BANK_TRANSACTION_OUTGOING_SCHEDULED', 'Jane Landlord', [
+        {'type': 'table', 'title': 'Übersicht', 'data': [
+            {'title': 'Empfänger', 'detail': {'text': 'Jane Landlord', 'type': 'text'}},
+            {'title': 'IBAN', 'detail': {'text': IBAN_A, 'type': 'text'}},
+            {'title': 'Gesamt', 'detail': {'text': '700,00\xa0€', 'type': 'text'}},
+        ]},
+    ], subtitle='Gesendet', status='EXECUTED', amount={'value': -700.0, 'currency': 'EUR'})
+    csv_out, skipped = sync_connectors.trade_republic_events_to_csv([event])
+    [row] = list(csv.DictReader(io.StringIO(csv_out)))
+
+    assert skipped == {}
+    assert (row['id_transaction'], row['type'], row['amount'], row['counterparty_name']) == (
+        'so1', 'TRANSFER_OUTBOUND', '-700.0', 'Jane Landlord')
+    [parsed] = ft.parse_trade_republic_csv(csv_out)['rows']
+    assert (parsed['id_transaction'], parsed['amount'], parsed['payee']) == ('tr_so1', Decimal('-700.00'), 'Jane Landlord')

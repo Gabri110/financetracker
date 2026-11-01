@@ -108,7 +108,8 @@ folders) on the `/data` volume.
   write a CSV in the parser's format into the source folder, then `run_bank_import` runs
   with the settings saved by the last manual import. A TR fund switch
   (`INTERNAL_MUTUAL_FUND_SWITCH`, no cash, no ISIN) becomes `SWITCH_OUT`/`SWITCH_IN` rows
-  (`<id>_from`/`<id>_to`) that move units and cost basis between holdings matched by name.
+  (`<id>_from`/`<id>_to`) that move units and cost basis between holdings matched by name;
+  legs already booked by hand (same holding, type, quantity, ±3 days) are skipped.
   State lives in user settings: `sync.<source>`, `enable_banking.<source>`,
   `revolut.custom_categories`. See `INSTALL.md`.
 
