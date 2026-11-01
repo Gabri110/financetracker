@@ -33,6 +33,7 @@ data/processed/*/**
 .pytr/
 .DS_Store
 .claude/
+.vscode/
 
 # Desktop (Tauri)
 desktop/node_modules/
