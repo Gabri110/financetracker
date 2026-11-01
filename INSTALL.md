@@ -63,7 +63,8 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
   stay income and are also booked as dividends of a "Trade Republic interest & Saveback" holding
   (so they count in the portfolio return); the tax TR withholds on them is a separate expense
   row ("Withholding tax", category text "Taxes") on the cash account. Each sync also sets holding prices from your TR
-  portfolio and warns when an imported quantity differs from TR's.
+  portfolio and warns when an imported quantity differs from TR's; private-equity funds take
+  TR's quantity instead, since TR counts savings-plan units that are paid but not yet settled.
 - **Bankinter / ING** — open banking via [Enable Banking](https://enablebanking.com) (free
   "restricted" mode, only your own accounts):
   1. Sign up in the Enable Banking Control Panel and create a **production** application.

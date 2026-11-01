@@ -333,3 +333,31 @@ def test_snapshot_rejects_non_finite_values(client, db, user_id, value):
     })
     assert response.status_code == 302
     assert db.execute('SELECT COUNT(*) FROM investment_snapshots').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('asset_class', ['Private Equity Fund', 'ETF'])
+def test_editing_a_holding_keeps_the_isin_the_form_hides(client, db, user_id, asset_class):
+    # The form disables (so doesn't send) the ISIN field unless the class is IF.
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, asset_class, 20, 100, 105)
+    db.execute("UPDATE investment_holdings SET isin = 'LU0000000PE1' WHERE id = ?", (holding_id,))
+    db.commit()
+    client.post(f'/investments/holdings/{holding_id}/edit', data={
+        'account_id': account_id, 'asset_name': 'Asset', 'ticker': '', 'asset_class': asset_class,
+        'currency': 'EUR', 'quantity': '21', 'avg_cost': '101', 'current_price': '105',
+    })
+    row = db.execute('SELECT isin, quantity, avg_cost FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()
+    assert (row['isin'], row['quantity'], row['avg_cost']) == ('LU0000000PE1', 21, 101)
+
+
+def test_editing_an_if_holding_keeps_the_ticker_the_form_hides(client, db, user_id):
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'IF', 10, 10, 10)
+    db.execute("UPDATE investment_holdings SET ticker = 'FUND', isin = 'IE0000000IF1' WHERE id = ?", (holding_id,))
+    db.commit()
+    client.post(f'/investments/holdings/{holding_id}/edit', data={
+        'account_id': account_id, 'asset_name': 'Asset', 'isin': 'IE0000000IF2', 'asset_class': 'IF',
+        'currency': 'EUR', 'quantity': '10', 'avg_cost': '10', 'current_price': '10',
+    })
+    row = db.execute('SELECT ticker, isin FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()
+    assert (row['ticker'], row['isin']) == ('FUND', 'IE0000000IF2')

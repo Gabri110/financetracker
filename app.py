@@ -3168,8 +3168,14 @@ def edit_investment_holding(holding_id):
     if request.method == 'POST':
         account_id = request.form.get('account_id', type=int)
         asset_name = request.form.get('asset_name', '').strip()
-        ticker = request.form.get('ticker', '').strip().upper()
-        isin = normalize_isin(request.form.get('isin', ''))
+        # The form disables the identifier a class doesn't use (the ISIN unless IF,
+        # the ticker for IF), and a disabled field isn't sent: keep the stored one,
+        # or the importers and the TR portfolio check lose track of the holding.
+        if 'ticker' in request.form:
+            ticker = request.form['ticker'].strip().upper()
+        else:
+            ticker = holding['ticker'] or ''
+        isin = normalize_isin(request.form['isin'] if 'isin' in request.form else holding['isin'])
         asset_class = request.form.get('asset_class', '').strip()
         currency = normalize_currency(request.form.get('currency', 'EUR'))
 
@@ -6220,7 +6226,9 @@ def sync_trade_republic(db, user_id):
 
 def apply_trade_republic_portfolio(db, user_id, positions):
     """Set the TR investment account's holdings to the prices TR quotes, and warn
-    where the imported quantity differs from TR's (a missed event)."""
+    where the imported quantity differs from TR's (a missed event). Private-equity
+    funds take TR's quantity instead: TR already counts the units of savings-plan
+    orders that are paid but not settled, which the timeline only reports later."""
     settings = get_user_setting(db, user_id, 'bank_import.trade_republic', {}) or {}
     account_id = settings.get('investment_account_id') if settings.get('create_investments') else None
     if not account_id:
@@ -6236,6 +6244,7 @@ def apply_trade_republic_portfolio(db, user_id, positions):
         else:
             unkeyed.setdefault((row['asset_name'] or '').strip().lower(), row)
     updated = 0
+    adopted = 0
     mismatches = []
     for position in positions:
         holding = holdings.get(normalize_isin(position['isin']))
@@ -6253,10 +6262,22 @@ def apply_trade_republic_portfolio(db, user_id, positions):
             )
             updated += 1
         quantity = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES)
-        if abs(quantity - position['quantity']) > Decimal('0.0001'):
-            mismatches.append(f"{holding['asset_name']} (app {quantity.normalize():f}, TR {position['quantity']:f})")
+        if abs(quantity - position['quantity']) <= Decimal('0.0001'):
+            continue
+        if holding['asset_class'] == 'Private Equity Fund':
+            # The average cost stays: the extra units were bought at about the same price.
+            db.execute(
+                '''UPDATE investment_holdings SET quantity = ?, updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND user_id = ?''',
+                (float(position['quantity'].quantize(DECIMAL_QUANTITY_PLACES)), holding['id'], user_id),
+            )
+            adopted += 1
+            continue
+        mismatches.append(f"{holding['asset_name']} (app {quantity.normalize():f}, TR {position['quantity']:f})")
     db.commit()
     messages = [(f'Trade Republic: updated the price of {updated} holdings.', 'success')] if updated else []
+    if adopted:
+        messages.append((f'Trade Republic: took the quantity of {adopted} private-equity holdings from TR.', 'info'))
     if mismatches:
         messages.append((
             'Trade Republic: quantities differ from your TR portfolio: ' + '; '.join(mismatches) + '.',

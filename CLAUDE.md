@@ -110,6 +110,9 @@ folders) on the `/data` volume.
   (`INTERNAL_MUTUAL_FUND_SWITCH`, no cash, no ISIN) becomes `SWITCH_OUT`/`SWITCH_IN` rows
   (`<id>_from`/`<id>_to`) that move units and cost basis between holdings matched by name;
   legs already booked by hand (same holding, type, quantity, ±3 days) are skipped.
+  `apply_trade_republic_portfolio` sets prices from TR's portfolio and warns on quantity
+  differences, except Private Equity Fund holdings, which take TR's quantity (it includes
+  paid, unsettled savings-plan units).
   State lives in user settings: `sync.<source>`, `enable_banking.<source>`,
   `revolut.custom_categories`. See `INSTALL.md`.
 

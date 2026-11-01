@@ -15,7 +15,13 @@ from werkzeug.utils import secure_filename
 import app as ft
 import sync_connectors
 from sync_connectors import SyncError
-from tests.helpers import csv_text, make_account, make_investment_account, write_xlsx
+from tests.helpers import (
+    csv_text,
+    make_account,
+    make_holding,
+    make_investment_account,
+    write_xlsx,
+)
 
 IBAN_A = 'ES1100000000000000000001'
 IBAN_B = 'ES2200000000000000000002'
@@ -619,6 +625,32 @@ def test_trade_republic_portfolio_gives_a_switched_in_fund_its_isin(db, user_id)
     assert messages == [('Trade Republic: updated the price of 2 holdings.', 'success')]
     money = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Money Market Fund'").fetchone()
     assert (money['isin'], money['current_price']) == (MONEY_ISIN, 10005.0)
+
+
+def test_trade_republic_portfolio_gives_private_equity_trs_quantity(db, user_id):
+    # TR already counts the units of paid, unsettled savings-plan orders; other
+    # holdings keep their imported quantity and only get a warning.
+    settings = tr_investment_settings(db, user_id)
+    save_setting(db, user_id, 'bank_import.trade_republic', settings)
+    account_id = settings['investment_account_id']
+    pe_id = make_holding(db, user_id, account_id, 'Private Equity Fund', 20, 100, 100, name='Private Equity')
+    etf_id = make_holding(db, user_id, account_id, 'ETF', 5, 50, 50, name='World ETF')
+    db.execute("UPDATE investment_holdings SET isin = 'LU0000000PE1' WHERE id = ?", (pe_id,))
+    db.execute('UPDATE investment_holdings SET isin = ? WHERE id = ?', (ISIN, etf_id))
+    db.commit()
+
+    messages = ft.apply_trade_republic_portfolio(db, user_id, [
+        {'isin': 'LU0000000PE1', 'name': 'Private Equity', 'quantity': Decimal('21.5'), 'price': Decimal('104')},
+        {'isin': ISIN, 'name': 'World ETF', 'quantity': Decimal('6'), 'price': Decimal('52')},
+    ])
+    assert messages == [
+        ('Trade Republic: updated the price of 2 holdings.', 'success'),
+        ('Trade Republic: took the quantity of 1 private-equity holdings from TR.', 'info'),
+        ('Trade Republic: quantities differ from your TR portfolio: World ETF (app 5, TR 6).', 'warning'),
+    ]
+    rows = {row['id']: row for row in db.execute('SELECT * FROM investment_holdings')}
+    assert (rows[pe_id]['quantity'], rows[pe_id]['avg_cost'], rows[pe_id]['current_price']) == (21.5, 100, 104)
+    assert rows[etf_id]['quantity'] == 5
 
 
 def test_bank_connection_checks_the_oauth_state(client, db, user_id, enable_banking):
