@@ -1,5 +1,6 @@
 """Sync page: connector output through the parsers, the saved-settings import and the
 /sync routes. Connectors are stubbed, so nothing here touches the network or pytr."""
+import csv
 import html
 import io
 import os
@@ -479,6 +480,144 @@ def test_trade_republic_portfolio_failure_keeps_the_import(client, db, user_id, 
     page = page_text(client.post('/sync/trade_republic', follow_redirects=True))
     assert 'prices not updated: socket closed' in page
     assert len(transaction_rows(db)) == 1
+
+
+# --- Trade Republic fund switches -------------------------------------------------
+
+SP500_ISIN = 'IE00000000S5'
+WORLD_ISIN = 'IE00000000W1'
+MONEY_ISIN = 'IE00000000M2'
+
+
+def tr_raw_event(event_id, day, event_type, title, sections, **extra):
+    """A pytr timeline event (with its details) as fetch_trade_republic_events returns it."""
+    return {
+        'id': event_id, 'timestamp': f'2026-10-{day:02d}T10:00:00.000+0000', 'title': title,
+        'subtitle': '', 'eventType': event_type, 'status': None, 'details': {'id': event_id, 'sections': sections},
+        **extra,
+    }
+
+
+def tr_switch_event(event_id, day, from_name, to_name, from_leg, to_leg):
+    """INTERNAL_MUTUAL_FUND_SWITCH as TR sends it: no amount, no ISIN, German numbers."""
+    def item(title, text):
+        return {'title': title, 'detail': {'text': text, 'type': 'text'}, 'style': 'plain'}
+    return tr_raw_event(event_id, day, 'INTERNAL_MUTUAL_FUND_SWITCH', from_name, [
+        {'type': 'header', 'title': 'Traspaso 1.000,00\xa0€', 'data': {'status': 'executed'},
+         'action': {'type': 'instrumentDetail', 'payload': from_name}},
+        {'type': 'table', 'title': 'Übersicht', 'data': [
+            {'title': 'Traspaso', 'detail': {'text': 'Abgeschlossen', 'type': 'status'}},
+            item('Übertragung von', from_name),
+            item('Umtausch in', to_name),
+            item('Transaction 1', from_leg),
+            item('Transaction 2', to_leg),
+            item('Gebühr', 'Kostenlos'),
+            item('Summe', '1.000,00\xa0€'),
+        ]},
+    ], icon='logos/issuer_fund/v2')
+
+
+def test_trade_republic_fund_switch_becomes_a_sell_and_a_buy_without_cash():
+    events = [
+        # A savings-plan buy elsewhere in the fetch names the MSCI World fund's ISIN.
+        tr_raw_event('plan1', 1, 'SAVINGS_PLAN_EXECUTED', 'World Index Fund', [
+            {'type': 'header', 'title': 'Sparplan', 'data': {},
+             'action': {'type': 'instrumentDetail', 'payload': WORLD_ISIN}},
+        ], amount={'value': -50.0, 'currency': 'EUR'}, status='EXECUTED'),
+        tr_switch_event('sw1', 5, 'S&P 500 Index Fund', 'World Index Fund',
+                        '80,000000 times 12,50\xa0€', '1.000,000000 times 1,00\xa0€'),
+        tr_raw_event('sw2', 6, 'INTERNAL_MUTUAL_FUND_SWITCH', 'Broken', [{'type': 'table', 'data': []}]),
+    ]
+    csv_out, skipped = sync_connectors.trade_republic_events_to_csv(events)
+    rows = list(csv.DictReader(io.StringIO(csv_out)))
+
+    assert skipped == {'unparsed INTERNAL_MUTUAL_FUND_SWITCH': 1}
+    switch = [row for row in rows if row['type'].startswith('SWITCH')]
+    assert [(row['id_transaction'], row['type'], row['name'], row['symbol'], row['shares'], row['price'],
+             row['amount'], row['currency']) for row in switch] == [
+        ('sw1_from', 'SWITCH_OUT', 'S&P 500 Index Fund', '', '80.000000', '12.50', '0', 'EUR'),
+        ('sw1_to', 'SWITCH_IN', 'World Index Fund', WORLD_ISIN, '1000.000000', '1.00', '0', 'EUR'),
+    ]
+    assert switch[0]['date'] == '2026-10-05'
+
+
+def tr_switch_csv():
+    """Two funds bought, then S&P -> money-market fund -> World, as the pytr sync writes it."""
+    def row(id_transaction, day, row_type, amount, name, symbol, shares, price, **extra):
+        return {'datetime': f'2026-10-{day:02d}T10:00:00', 'date': f'2026-10-{day:02d}',
+                'category': 'TRADING', 'type': row_type, 'amount': amount, 'currency': 'EUR',
+                'id_transaction': id_transaction, 'name': name, 'symbol': symbol,
+                'shares': shares, 'price': price, **extra}
+    fund = {'asset_class': 'MUTUAL_FUND'}
+    return sync_connectors.rows_to_csv_text(sync_connectors.TRADE_REPUBLIC_CSV_FIELDS, [
+        row('buy_sp', 1, 'BUY', '-501.00', 'S&P 500 Index Fund', SP500_ISIN, '100', '5', fee='-1'),
+        row('buy_world', 1, 'BUY', '-40.00', 'World Index Fund', WORLD_ISIN, '20', '2'),
+        # Not an ISIN in sight: the switch legs name the funds only.
+        row('sw1_from', 5, 'SWITCH_OUT', '0', 'S&P 500 Index Fund', '', '60', '8', **fund),
+        row('sw1_to', 5, 'SWITCH_IN', '0', 'Money Market Fund', '', '0.048', '10000', **fund),
+        row('sw2_from', 9, 'SWITCH_OUT', '0', 'Money Market Fund', '', '0.048', '10010', **fund),
+        row('sw2_to', 9, 'SWITCH_IN', '0', 'world index fund', '', '240.24', '2', **fund),
+    ])
+
+
+def test_trade_republic_fund_switch_moves_units_and_cost_basis(db, user_id):
+    write_source_file('trade_republic', '2026_10_10_pytr.csv', tr_switch_csv())
+    settings = tr_investment_settings(db, user_id)
+    result = import_with_settings(db, user_id, 'trade_republic', settings)
+    assert (result['ops_created'], result['holdings_created'], result['ops_unapplied']) == (6, 3, 0)
+
+    holdings = {row['asset_name']: row for row in db.execute('SELECT * FROM investment_holdings')}
+    sp500, money, world = (holdings[name] for name in ('S&P 500 Index Fund', 'Money Market Fund', 'World Index Fund'))
+    assert (sp500['quantity'], sp500['avg_cost']) == (40.0, 5.01)
+    assert (money['quantity'], money['isin'], money['asset_class']) == (0.0, '', 'IF')
+    # 60 S&P units cost 300.60; that basis, not the switch value (480), follows them.
+    assert (world['quantity'], round(world['avg_cost'], 4)) == (260.24, round((40 + 300.6) / 260.24, 4))
+
+    ops = {row['id_transaction']: row for row in db.execute('SELECT * FROM investment_operations')}
+    assert [(ops[key]['operation_type'], ops[key]['amount'], ops[key]['realized_gain']) for key in (
+        'tr_sw1_from', 'tr_sw1_to', 'tr_sw2_from', 'tr_sw2_to')] == [
+        ('sell', 300.6, 0.0), ('buy', 300.6, None), ('sell', 300.6, 0.0), ('buy', 300.6, None)]
+    assert ops['tr_sw2_to']['holding_id'] == world['id']
+    assert ft.build_investment_dashboard_data(db, user_id, 'EUR')['realized_gain'] == 0
+
+    # No cash moved: only the two purchases are on the cash account.
+    assert [row[0] for row in transaction_rows(db)] == ['tr_buy_sp', 'tr_buy_world']
+
+    again = import_with_settings(db, user_id, 'trade_republic', settings)
+    assert (again['ops_created'], again['ops_skipped']) == (0, 6)
+    assert db.execute('SELECT quantity FROM investment_holdings WHERE id = ?', (world['id'],)).fetchone()[0] == 260.24
+
+
+def test_trade_republic_fund_switch_in_a_later_sync_takes_the_basis_already_moved(db, user_id):
+    settings = tr_investment_settings(db, user_id)
+    rows = list(csv.DictReader(io.StringIO(tr_switch_csv())))
+    first, second = rows[:3], rows[3:]  # the sync window split the first switch
+    write_source_file('trade_republic', '2026_10_05_pytr.csv',
+                      sync_connectors.rows_to_csv_text(sync_connectors.TRADE_REPUBLIC_CSV_FIELDS, first))
+    import_with_settings(db, user_id, 'trade_republic', settings)
+    write_source_file('trade_republic', '2026_10_10_pytr.csv',
+                      sync_connectors.rows_to_csv_text(sync_connectors.TRADE_REPUBLIC_CSV_FIELDS, second))
+    import_with_settings(db, user_id, 'trade_republic', settings)
+
+    ops = {row['id_transaction']: row for row in db.execute('SELECT * FROM investment_operations')}
+    assert ops['tr_sw1_to']['amount'] == 300.6
+
+
+def test_trade_republic_portfolio_gives_a_switched_in_fund_its_isin(db, user_id):
+    settings = tr_investment_settings(db, user_id)
+    rows = list(csv.DictReader(io.StringIO(tr_switch_csv())))[:4]  # still in the money-market fund
+    write_source_file('trade_republic', '2026_10_05_pytr.csv',
+                      sync_connectors.rows_to_csv_text(sync_connectors.TRADE_REPUBLIC_CSV_FIELDS, rows))
+    import_with_settings(db, user_id, 'trade_republic', settings)
+    save_setting(db, user_id, 'bank_import.trade_republic', settings)
+
+    messages = ft.apply_trade_republic_portfolio(db, user_id, [
+        {'isin': SP500_ISIN, 'name': 'S&P 500 Index Fund', 'quantity': Decimal('40'), 'price': Decimal('8')},
+        {'isin': MONEY_ISIN, 'name': 'Money Market Fund', 'quantity': Decimal('0.048'), 'price': Decimal('10005')},
+    ])
+    assert messages == [('Trade Republic: updated the price of 2 holdings.', 'success')]
+    money = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Money Market Fund'").fetchone()
+    assert (money['isin'], money['current_price']) == (MONEY_ISIN, 10005.0)
 
 
 def test_bank_connection_checks_the_oauth_state(client, db, user_id, enable_banking):

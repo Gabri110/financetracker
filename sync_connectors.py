@@ -302,7 +302,11 @@ TR_PRIVATE_PREPAYMENT_EVENTS = {'PRIVATE_MARKETS_ORDER_CREATED'}
 TR_PRIVATE_SETTLEMENT_EVENTS = {'PRIVATE_MARKET_FUND_TRADE_EXECUTED', 'PRIVATE_MARKETS_TRADE_EXECUTED'}
 TR_DIVIDEND_EVENTS = {'CREDIT'}
 TR_TAX_EVENTS = {'SSP_TAX_CORRECTION', 'SSP_TAX_CORRECTION_INVOICE', 'TAX_CORRECTION', 'TAX_REFUND'}
+TR_FUND_SWITCH_EVENTS = {'INTERNAL_MUTUAL_FUND_SWITCH'}
 TR_SKIPPED_STATUSES = {'CANCELED', 'CANCELLED', 'FAILED', 'PENDING', 'REJECTED'}
+# A fund-switch leg ("Transaction 1" / "Transaction 2"): "<shares> times <price> €".
+TR_SWITCH_LEG_RE = re.compile(r'^([\d.,]+)\D+?([\d.,]+)\s*(\S*)$')
+TR_CURRENCY_SYMBOLS = {'€': 'EUR', '$': 'USD', '£': 'GBP'}
 
 
 def _import_pytr():
@@ -391,12 +395,52 @@ def fetch_trade_republic_portfolio():
     ]
 
 
+def _tr_detail_number(text):
+    """Decimal from a TR detail number, German ('1.234,56') or plain ('1234.56')."""
+    if ',' in text:
+        text = text.replace('.', '').replace(',', '.')
+    return Decimal(text)
+
+
+def trade_republic_switch_legs(raw):
+    """(from name, to name, [(shares, price, currency)] for the from and to fund)
+    of an INTERNAL_MUTUAL_FUND_SWITCH event, or None if its details don't parse.
+    pytr doesn't map this event: it moves no cash and names the funds without
+    their ISINs, so the legs are read from the overview table."""
+    from_name = raw.get('title') or ''
+    to_name = ''
+    legs = []
+    for section in (raw.get('details') or {}).get('sections') or []:
+        if section.get('type') != 'table':
+            continue
+        for item in section.get('data') or []:
+            title = item.get('title') or ''
+            text = ((item.get('detail') or {}).get('text') or '').strip()
+            if title == 'Übertragung von' and text:
+                from_name = text
+            elif title == 'Umtausch in':
+                to_name = text
+            elif title.startswith('Transa') and (match := TR_SWITCH_LEG_RE.match(text)):
+                try:
+                    legs.append((
+                        _tr_detail_number(match[1]), _tr_detail_number(match[2]),
+                        TR_CURRENCY_SYMBOLS.get(match[3], match[3] or 'EUR'),
+                    ))
+                except ArithmeticError:
+                    return None
+    if not (from_name and to_name and len(legs) == 2):
+        return None
+    return from_name, to_name, legs
+
+
 def trade_republic_events_to_csv(raw_events):
     """Map pytr timeline events to TR official-export rows.
     Returns (csv_text, skipped_counts)."""
     _, Event, _ = _import_pytr()
     rows = []
     skipped = {}
+    switches = []
+    isin_by_name = {}
 
     def skip(reason):
         skipped[reason] = skipped.get(reason, 0) + 1
@@ -410,6 +454,12 @@ def trade_republic_events_to_csv(raw_events):
             event = Event.from_dict(raw)
         except Exception:
             skip(f'unparsed {event_type or "event"}')
+            continue
+        if event.isin and event.title:
+            isin_by_name.setdefault(event.title, event.isin)
+        if event_type in TR_FUND_SWITCH_EVENTS:
+            # Mapped after the loop, once every fetched trade has named its ISIN.
+            switches.append((raw, event))
             continue
 
         value = event.value if event.value is not None else (raw.get('amount') or {}).get('value')
@@ -479,6 +529,27 @@ def trade_republic_events_to_csv(raw_events):
             rows.append(trade_row('BUY', 0, 'PRIVATE_FUND'))
         else:
             skip(event_type or 'unknown event')
+
+    for raw, event in switches:
+        legs = trade_republic_switch_legs(raw)
+        if not legs:
+            skip(f"unparsed {raw['eventType']}")
+            continue
+        from_name, to_name, (from_leg, to_leg) = legs
+        timestamp = event.date.replace(tzinfo=None)
+        # '_from' sorts before '_to': the importer takes the units out before it
+        # carries their cost in. No cash moves; the ISIN is only known if a
+        # fetched trade named the fund.
+        for row_type, suffix, name, (shares, price, currency) in (
+            ('SWITCH_OUT', 'from', from_name, from_leg), ('SWITCH_IN', 'to', to_name, to_leg),
+        ):
+            rows.append({
+                'datetime': timestamp.isoformat(timespec='seconds'), 'date': timestamp.date().isoformat(),
+                'category': 'TRADING', 'type': row_type, 'asset_class': 'MUTUAL_FUND', 'name': name,
+                'symbol': isin_by_name.get(name, ''), 'shares': shares, 'price': price, 'amount': 0,
+                'currency': currency, 'description': f'Fund switch: {from_name} -> {to_name}',
+                'id_transaction': f"{raw['id']}_{suffix}",
+            })
 
     rows.sort(key=lambda row: (row['datetime'], row['id_transaction']))
     return rows_to_csv_text(TRADE_REPUBLIC_CSV_FIELDS, rows), skipped

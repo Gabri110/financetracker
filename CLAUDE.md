@@ -97,7 +97,7 @@ folders) on the `/data` volume.
   the return lives in the value itself â€” never also write a 'dividend' operation for it.
   Evolution baselines come from `get_holding_base_value` (last valuation + contributions
   since). Trades only overwrite `current_price` via `trade_price_or_current`.
-- See `ROADMAP.md` for known gaps (transfers, refunds, TR sells/dividends, Mintos withdrawals).
+- See `ROADMAP.md` for known gaps (transfers, refunds, Mintos withdrawals).
 
 ### Bank import & Sync page
 - File importers: `BANK_IMPORT_SOURCES` + `BANK_IMPORT_PARSERS` in `app.py`; files live in
@@ -106,8 +106,11 @@ folders) on the `/data` volume.
 - `/sync` (`sync_connectors.py`, the only module besides `app.py`): Revolut (pasted cURL of the
   web app's API), Trade Republic (`pytr`), Bankinter/ING (Enable Banking PSD2). Connectors
   write a CSV in the parser's format into the source folder, then `run_bank_import` runs
-  with the settings saved by the last manual import. State lives in user settings:
-  `sync.<source>`, `enable_banking.<source>`, `revolut.custom_categories`. See `INSTALL.md`.
+  with the settings saved by the last manual import. A TR fund switch
+  (`INTERNAL_MUTUAL_FUND_SWITCH`, no cash, no ISIN) becomes `SWITCH_OUT`/`SWITCH_IN` rows
+  (`<id>_from`/`<id>_to`) that move units and cost basis between holdings matched by name.
+  State lives in user settings: `sync.<source>`, `enable_banking.<source>`,
+  `revolut.custom_categories`. See `INSTALL.md`.
 
 ## Data & secrets
 

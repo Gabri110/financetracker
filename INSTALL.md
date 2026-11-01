@@ -58,7 +58,8 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
   terminal in the checkout: `uv run pytr login --v2 --store_credentials` (phone + PIN are stored by
   pytr in `~/.pytr`, not by this app). When the session expires, click "Log in" on the Sync page
   and approve the push in the Trade Republic app. With "create investments" ticked on Bank
-  Import, buys, sells and dividends become investment operations; interest and Saveback rewards
+  Import, buys, sells, dividends and fund switches (units and cost basis move to the new fund)
+  become investment operations; interest and Saveback rewards
   stay income and are also booked as dividends of a "Trade Republic interest & Saveback" holding
   (so they count in the portfolio return); the tax TR withholds on them is a separate expense
   row ("Withholding tax", category text "Taxes") on the cash account. Each sync also sets holding prices from your TR

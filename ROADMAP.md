@@ -91,8 +91,11 @@ investments dashboard.
 **Audit notes (2026-10):**
 - Trade Republic: BUY/SELL/DIVIDEND, interest and Saveback now become investment operations
   (fees in the cost, fee + tax in realized gains), and the tax withheld on interest, Saveback and
-  dividends is booked on the cash account as a separate expense. Still open: sells imported after
-  the fact use today's average cost.
+  dividends is booked on the cash account as a separate expense. Fund switches inside TR
+  (`INTERNAL_MUTUAL_FUND_SWITCH`) move units and cost basis from one fund to the other without a
+  cash row or realized gain. Still open: sells imported after the fact use today's average cost;
+  a switch names its funds without ISINs, so a fund no fetched trade identifies is matched by
+  name and only gets its ISIN from the next TR portfolio check.
 - Mintos: withdrawals and other unknown transaction types are skipped by `parse_mintos_xlsx`,
   so value is overstated and cost basis never decreases. The current Mintos holding's stored
   valuation returns are off by roughly the withdrawn amount (totals and YTD are now derived

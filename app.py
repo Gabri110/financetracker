@@ -257,6 +257,9 @@ TRADE_REPUBLIC_INCOME_TYPES = {
     'BENEFITS_SAVEBACK',
 }
 TRADE_REPUBLIC_TRADE_TYPES = {'BUY', 'SELL', 'PRIVATE_MARKET_BUY'}
+# Legs of a fund switch inside TR (written by the pytr sync): units of one fund
+# exchanged for another, no cash. They may name the fund without its ISIN.
+TRADE_REPUBLIC_SWITCH_TYPES = {'SWITCH_OUT', 'SWITCH_IN'}
 # Cash income that is also an investment return: booked as a dividend on one
 # 'Cash' holding per investment account, so it shows in the portfolio return.
 TRADE_REPUBLIC_RETURN_TYPES = {'INTEREST_PAYMENT', 'BENEFITS_SAVEBACK'}
@@ -4254,7 +4257,7 @@ def parse_revolut_csv(csv_text):
 
 def parse_trade_republic_csv(csv_text):
     """Parse a Trade Republic export into cash rows plus investment rows
-    (buys, sells, dividends, interest and Saveback rewards)."""
+    (buys, sells, fund switches, dividends, interest and Saveback rewards)."""
     reader = csv.DictReader(io.StringIO(csv_text))
     rows = []
     investment_rows = []
@@ -4284,6 +4287,27 @@ def parse_trade_republic_csv(csv_text):
             transaction_type = 'income' if amount >= 0 else 'expense'
 
         id_transaction = f'tr_{raw_id}'
+        symbol = normalize_isin(row.get('symbol'))
+        investment_row = {
+            'id_transaction': id_transaction,
+            'date': date,
+            'operation': row_type,
+            'asset_class': (row.get('asset_class') or '').strip().upper(),
+            'name': (row.get('name') or '').strip(),
+            'symbol': symbol,
+            'shares': (row.get('shares') or '').strip(),
+            'price': (row.get('price') or '').strip(),
+            'amount': abs(amount),
+            'fee': (row.get('fee') or '').strip(),
+            'tax': (row.get('tax') or '').strip(),
+            'currency': normalize_currency(row.get('currency')),
+        }
+        if row_type in TRADE_REPUBLIC_SWITCH_TYPES:
+            # A fund switch moves units only: no cash row.
+            if investment_row['shares'] and investment_row['price']:
+                investment_rows.append(investment_row)
+            continue
+
         rows.append({
             'id_transaction': id_transaction,
             'legacy_id': None,
@@ -4310,21 +4334,6 @@ def parse_trade_republic_csv(csv_text):
                     'description': f"Withholding tax: {rows[-1]['description'] or row_type}",
                 })
 
-        symbol = normalize_isin(row.get('symbol'))
-        investment_row = {
-            'id_transaction': id_transaction,
-            'date': date,
-            'operation': row_type,
-            'asset_class': (row.get('asset_class') or '').strip().upper(),
-            'name': (row.get('name') or '').strip(),
-            'symbol': symbol,
-            'shares': (row.get('shares') or '').strip(),
-            'price': (row.get('price') or '').strip(),
-            'amount': abs(amount),
-            'fee': (row.get('fee') or '').strip(),
-            'tax': (row.get('tax') or '').strip(),
-            'currency': normalize_currency(row.get('currency')),
-        }
         # Only settled trades (shares + price) move units. PRIVATE_MARKET_BUY rows
         # are cash pre-payments that are settled later by a BUY row for the same
         # ISIN — creating units from them would double-count.
@@ -5433,7 +5442,16 @@ def get_tr_holding(db, user_id, investment_account_id, row, create):
         holding = db.execute(
             'SELECT * FROM investment_holdings WHERE user_id = ? AND account_id = ? AND isin = ?',
             (user_id, investment_account_id, row['symbol']),
-        ).fetchone()
+        ).fetchone() if row['symbol'] else None
+        if not holding and row['operation'] in TRADE_REPUBLIC_SWITCH_TYPES:
+            # Fund switches name the fund, often without its ISIN.
+            holding = db.execute(
+                """SELECT * FROM investment_holdings
+                   WHERE user_id = ? AND account_id = ? AND asset_class != 'Cash'
+                     AND LOWER(TRIM(asset_name)) = LOWER(?)
+                   ORDER BY id LIMIT 1""",
+                (user_id, investment_account_id, row['name']),
+            ).fetchone()
         name = row['name'] or row['symbol']
         isin = row['symbol']
         asset_class = TRADE_REPUBLIC_ASSET_CLASS_MAP.get(row['asset_class'], 'ETF')
@@ -5452,12 +5470,14 @@ def get_tr_holding(db, user_id, investment_account_id, row, create):
 def import_tr_investment_ops(db, user_id, investment_account_id, investment_rows):
     """Create buy/sell/dividend operations (and holdings as needed) from Trade
     Republic rows. Interest and Saveback rewards become dividends of the 'Cash'
-    holding. Idempotent via investment_operations.id_transaction.
+    holding; a fund switch is a sell and a buy that carry the cost basis over
+    (no realized gain). Idempotent via investment_operations.id_transaction.
     Returns (created, already imported, holdings created, not applicable)."""
     ops_created = 0
     ops_skipped = 0
     ops_unapplied = 0
     holdings_created = 0
+    switched_costs = {}  # SWITCH_OUT id -> cost basis it took from the old fund
 
     for row in investment_rows:
         existing = db.execute(
@@ -5473,26 +5493,40 @@ def import_tr_investment_ops(db, user_id, investment_account_id, investment_rows
         tax = tr_decimal_magnitude(row.get('tax'))
         quantity = price = realized_gain = None
 
-        if operation in ('BUY', 'SELL'):
+        if operation in ('BUY', 'SELL') or operation in TRADE_REPUBLIC_SWITCH_TYPES:
             try:
                 quantity = Decimal(row['shares']).quantize(DECIMAL_QUANTITY_PLACES)
                 price = Decimal(row['price']).quantize(DECIMAL_MONEY_PLACES)
             except InvalidOperation:
                 ops_unapplied += 1
                 continue
-            if quantity <= 0 or price <= 0 or not row['symbol']:
+            fund_known = row['symbol'] or (operation in TRADE_REPUBLIC_SWITCH_TYPES and row['name'])
+            if quantity <= 0 or price <= 0 or not fund_known:
                 ops_unapplied += 1
                 continue
 
         # Sells and dividends only apply to a holding that already exists.
         holding, created = get_tr_holding(
-            db, user_id, investment_account_id, row, create=operation not in ('SELL', 'DIVIDEND'),
+            db, user_id, investment_account_id, row, create=operation not in ('SELL', 'SWITCH_OUT', 'DIVIDEND'),
         )
         holdings_created += created
 
-        if operation == 'BUY':
-            # The fee is part of what the units cost.
-            amount = (quantity * price + fee).quantize(DECIMAL_MONEY_PLACES)
+        if operation in ('BUY', 'SWITCH_IN'):
+            if operation == 'BUY':
+                # The fee is part of what the units cost.
+                amount = (quantity * price + fee).quantize(DECIMAL_MONEY_PLACES)
+            else:
+                # The new units cost what the switched-out ones did (from this run,
+                # or an earlier one); at market value if that leg wasn't applied.
+                out_id = row['id_transaction'].removesuffix('_to') + '_from'
+                moved = switched_costs.get(out_id)
+                if moved is None:
+                    out_op = db.execute(
+                        'SELECT amount FROM investment_operations WHERE user_id = ? AND id_transaction = ?',
+                        (user_id, out_id),
+                    ).fetchone()
+                    moved = Decimal(str(out_op['amount'])) if out_op else quantity * price
+                amount = moved.quantize(DECIMAL_MONEY_PLACES)
             old_qty = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES)
             old_avg = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
             new_qty = (old_qty + quantity).quantize(DECIMAL_QUANTITY_PLACES)
@@ -5505,7 +5539,7 @@ def import_tr_investment_ops(db, user_id, investment_account_id, investment_rows
                 (float(new_qty), float(new_avg), float(new_price), holding['id'], user_id),
             )
             operation_type = 'buy'
-        elif operation == 'SELL':
+        elif operation in ('SELL', 'SWITCH_OUT'):
             old_qty = Decimal(str(holding['quantity'] or 0)).quantize(DECIMAL_QUANTITY_PLACES) if holding else Decimal('0')
             if not holding or quantity - old_qty > FRACTIONAL_TOLERANCE:
                 ops_unapplied += 1
@@ -5514,8 +5548,14 @@ def import_tr_investment_ops(db, user_id, investment_account_id, investment_rows
             new_qty = old_qty - quantity
             if abs(new_qty) <= FRACTIONAL_TOLERANCE:
                 new_qty = Decimal('0')
-            amount = (quantity * price).quantize(DECIMAL_MONEY_PLACES)
-            realized_gain = ((price - old_avg) * quantity - fee - tax).quantize(DECIMAL_MONEY_PLACES)
+            if operation == 'SELL':
+                amount = (quantity * price).quantize(DECIMAL_MONEY_PLACES)
+                realized_gain = ((price - old_avg) * quantity - fee - tax).quantize(DECIMAL_MONEY_PLACES)
+            else:
+                # Not a sale: the units' cost basis moves on to the new fund.
+                amount = (quantity * old_avg).quantize(DECIMAL_MONEY_PLACES)
+                realized_gain = Decimal('0')
+                switched_costs[row['id_transaction']] = amount
             new_price = trade_price_or_current(db, holding, row['date'], price)
             db.execute(
                 '''UPDATE investment_holdings
@@ -5535,6 +5575,8 @@ def import_tr_investment_ops(db, user_id, investment_account_id, investment_rows
         note = {
             'INTEREST_PAYMENT': 'Trade Republic interest',
             'BENEFITS_SAVEBACK': 'Trade Republic Saveback',
+            'SWITCH_OUT': 'Trade Republic fund switch (cost basis moved to the new fund)',
+            'SWITCH_IN': 'Trade Republic fund switch (cost basis from the old fund)',
         }.get(operation, 'Imported from Trade Republic')
         db.execute(
             '''INSERT INTO investment_operations
@@ -6170,16 +6212,23 @@ def apply_trade_republic_portfolio(db, user_id, positions):
     account_id = settings.get('investment_account_id') if settings.get('create_investments') else None
     if not account_id:
         return []
-    holdings = {
-        normalize_isin(row['isin']): row for row in db.execute(
-            'SELECT * FROM investment_holdings WHERE user_id = ? AND account_id = ? AND isin IS NOT NULL',
-            (user_id, int(account_id)),
-        ).fetchall()
-    }
+    holdings = {}
+    unkeyed = {}  # funds a switch created by name, without an ISIN
+    for row in db.execute(
+        "SELECT * FROM investment_holdings WHERE user_id = ? AND account_id = ? AND asset_class != 'Cash'",
+        (user_id, int(account_id)),
+    ).fetchall():
+        if normalize_isin(row['isin']):
+            holdings[normalize_isin(row['isin'])] = row
+        else:
+            unkeyed.setdefault((row['asset_name'] or '').strip().lower(), row)
     updated = 0
     mismatches = []
     for position in positions:
         holding = holdings.get(normalize_isin(position['isin']))
+        if not holding and (holding := unkeyed.pop(position['name'].strip().lower(), None)):
+            db.execute('UPDATE investment_holdings SET isin = ? WHERE id = ? AND user_id = ?',
+                       (normalize_isin(position['isin']), holding['id'], user_id))
         if not holding:
             mismatches.append(f"{position['name']} (not imported, TR has {position['quantity']:f})")
             continue
