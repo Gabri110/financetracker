@@ -290,10 +290,12 @@ TR_INBOUND_EVENTS = {
 TR_OUTBOUND_EVENTS = {
     'BANK_TRANSACTION_OUTGOING', 'BANK_TRANSACTION_OUTGOING_SCHEDULED', 'OUTGOING_TRANSFER',
     'OUTGOING_TRANSFER_DELEGATION', 'PAYMENT_OUTBOUND', 'JUNIOR_P2P_TRANSFER',
+    'CARD_AFT',  # card "account funding transaction": money sent to an account of yours elsewhere
 }
 # Subtitles that are a status, not the counterparty (who is then the title,
 # e.g. a standing order: title = recipient, subtitle "Gesendet").
 TR_STATUS_SUBTITLES = {'Gesendet'}
+TR_UNMAPPED_CASH_SKIP = 'unmapped cash event'
 TR_INTEREST_EVENTS = {'INTEREST_PAYOUT', 'INTEREST_PAYOUT_CREATED'}
 TR_SAVEBACK_EVENTS = {'ACQUISITION_TRADE_PERK', 'BENEFITS_SAVEBACK_EXECUTION', 'SAVEBACK_AGGREGATE'}
 TR_TRADE_EVENTS = {
@@ -510,7 +512,7 @@ def trade_republic_events_to_csv(raw_events):
         elif event_type in TR_OUTBOUND_EVENTS:
             subtitle = raw.get('subtitle') or ''
             rows.append({**base, 'category': 'CASH', 'type': 'TRANSFER_OUTBOUND', 'amount': value,
-                         'counterparty_name': event.title if subtitle in TR_STATUS_SUBTITLES else subtitle})
+                         'counterparty_name': event.title if not subtitle or subtitle in TR_STATUS_SUBTITLES else subtitle})
         elif event_type in TR_INTEREST_EVENTS:
             rows.append({**base, 'category': 'CASH', 'type': 'INTEREST_PAYMENT', 'amount': value + abs(tax or 0)})
         elif event_type in TR_DIVIDEND_EVENTS:
@@ -519,10 +521,14 @@ def trade_republic_events_to_csv(raw_events):
         elif event_type in TR_TAX_EVENTS:
             rows.append({**base, 'category': 'CASH', 'type': 'TAX_REFUND', 'amount': value})
         elif event_type in TR_SAVEBACK_EVENTS:
-            # Same shape as the official export: a cash reward plus a buy.
-            rows.append({**base, 'category': 'CASH', 'type': 'BENEFITS_SAVEBACK', 'amount': abs(value),
-                         'id_transaction': f"{raw['id']}_reward"})
-            rows.append(trade_row('BUY', -abs(value)))
+            # Same shape as the official export: a gross cash reward (the import
+            # books the withheld tax from it) plus a buy of the net value.
+            rows.append({**base, 'category': 'CASH', 'type': 'BENEFITS_SAVEBACK',
+                         'amount': abs(value) + abs(tax or 0), 'id_transaction': f"{raw['id']}_reward"})
+            buy = trade_row('BUY', -abs(value), tax=None)
+            if buy['shares']:
+                buy['price'] = round(abs(value) / buy['shares'], 6)
+            rows.append(buy)
         elif event_type in TR_TRADE_EVENTS:
             rows.append(trade_row('BUY' if value < 0 else 'SELL', value))
         elif event_type in TR_PRIVATE_PREPAYMENT_EVENTS:
@@ -532,7 +538,9 @@ def trade_republic_events_to_csv(raw_events):
         elif event_type in TR_PRIVATE_SETTLEMENT_EVENTS:
             rows.append(trade_row('BUY', 0, 'PRIVATE_FUND'))
         else:
-            skip(event_type or 'unknown event')
+            # Never drop money silently: an unmapped event that moves cash is named
+            # with its amount, so the sync can warn about it.
+            skip(f'{TR_UNMAPPED_CASH_SKIP} {event_type} ({value:+.2f})' if value else event_type or 'unknown event')
 
     for raw, event in switches:
         legs = trade_republic_switch_legs(raw)

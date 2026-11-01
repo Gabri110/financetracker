@@ -6205,7 +6205,8 @@ def sync_trade_republic(db, user_id):
     messages = import_synced_source(db, user_id, 'trade_republic', filename, {'fetched': len(events)})
     if skipped:
         details = ', '.join(f'{count} {reason}' for reason, count in sorted(skipped.items()))
-        messages.append((f'Trade Republic: skipped events: {details}.', 'info'))
+        moves_cash = any(reason.startswith(sync_connectors.TR_UNMAPPED_CASH_SKIP) for reason in skipped)
+        messages.append((f'Trade Republic: skipped events: {details}.', 'warning' if moves_cash else 'info'))
     try:
         positions = sync_connectors.fetch_trade_republic_portfolio()
         messages += apply_trade_republic_portfolio(db, user_id, positions)

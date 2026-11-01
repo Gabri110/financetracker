@@ -4,6 +4,7 @@ import csv
 import html
 import io
 import os
+import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -819,3 +820,50 @@ def test_trade_republic_standing_order_is_an_outgoing_transfer():
         'so1', 'TRANSFER_OUTBOUND', '-700.0', 'Jane Landlord')
     [parsed] = ft.parse_trade_republic_csv(csv_out)['rows']
     assert (parsed['id_transaction'], parsed['amount'], parsed['payee']) == ('tr_so1', Decimal('-700.00'), 'Jane Landlord')
+
+
+def test_trade_republic_card_funding_is_an_outgoing_transfer_and_unknown_cash_is_named():
+    events = [
+        tr_raw_event('aft1', 6, 'CARD_AFT', 'Mintos', [], subtitle=None, status='EXECUTED',
+                     amount={'value': -1000.0, 'currency': 'EUR'}),
+        tr_raw_event('odd1', 7, 'SOMETHING_NEW', 'Shop', [], status='EXECUTED',
+                     amount={'value': -12.5, 'currency': 'EUR'}),
+    ]
+    csv_out, skipped = sync_connectors.trade_republic_events_to_csv(events)
+    [row] = list(csv.DictReader(io.StringIO(csv_out)))
+
+    assert (row['id_transaction'], row['type'], row['amount'], row['counterparty_name']) == (
+        'aft1', 'TRANSFER_OUTBOUND', '-1000.0', 'Mintos')
+    assert skipped == {'unmapped cash event SOMETHING_NEW (-12.50)': 1}
+
+
+def test_trade_republic_sync_warns_about_skipped_cash_events(client, trade_republic, monkeypatch):
+    monkeypatch.setattr(sync_connectors, 'trade_republic_events_to_csv',
+                        lambda events: ('', {'unmapped cash event SOMETHING_NEW (-12.50)': 1}))
+    page = page_text(client.post('/sync/trade_republic', follow_redirects=True))
+    # A warning, not info: money moved that the import left out.
+    assert re.search(r'alert-warning[^>]*>\s*Trade Republic: skipped events: '
+                     r'1 unmapped cash event SOMETHING_NEW \(-12\.50\)', page)
+
+
+def test_trade_republic_saveback_reward_is_gross_so_its_tax_is_taken_once(db, user_id):
+    event = tr_raw_event('sb1', 1, 'BENEFITS_SAVEBACK_EXECUTION', 'World Index Fund', [
+        {'type': 'header', 'title': 'Saveback', 'data': {},
+         'action': {'type': 'instrumentDetail', 'payload': WORLD_ISIN}},
+        {'title': 'Transaktion', 'data': [
+            {'title': 'Anteile', 'detail': {'text': '0,5'}},
+            {'title': 'Steuer', 'detail': {'text': '1,90 €'}},
+        ]},
+    ], subtitle='Saveback', status='EXECUTED', amount={'value': -8.1, 'currency': 'EUR'})
+    csv_out, _ = sync_connectors.trade_republic_events_to_csv([event])
+    rows = {row['id_transaction']: row for row in csv.DictReader(io.StringIO(csv_out))}
+
+    # Like the official export: the reward is gross, the buy is the net value invested.
+    assert (rows['sb1_reward']['amount'], rows['sb1_reward']['tax']) == ('10.0', '-1.9')
+    assert (rows['sb1']['type'], rows['sb1']['amount'], rows['sb1']['tax'], rows['sb1']['price']) == (
+        'BUY', '-8.1', '', '16.2')
+
+    # On the cash account the reward, its tax and the buy cancel out.
+    parsed = ft.parse_trade_republic_csv(csv_out)['rows']
+    assert {row['id_transaction']: row['amount'] for row in parsed} == {
+        'tr_sb1_reward': Decimal('10.00'), 'tr_sb1_reward_tax': Decimal('-1.90'), 'tr_sb1': Decimal('-8.10')}
