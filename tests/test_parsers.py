@@ -183,10 +183,12 @@ def test_parse_b100_csv():
     result = ft.parse_b100_csv(text)
     rows = result['rows']
 
-    assert [row['transaction_type'] for row in rows] == ['income', 'transfer', 'expense', 'expense']
+    # Moves into the savings pocket stay inside the (whole-bank) account: left out.
+    assert [row['transaction_type'] for row in rows] == ['income', 'expense', 'expense']
+    assert result['skipped'] == {'SAVINGS_POCKET': 1}
     assert rows[0]['date'] == '2026-01-05'
     # Identical rows stay distinct thanks to the occurrence index.
-    assert rows[2]['id_transaction'] != rows[3]['id_transaction']
+    assert rows[1]['id_transaction'] != rows[2]['id_transaction']
 
 
 # --- Edenred --------------------------------------------------------------------

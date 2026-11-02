@@ -185,26 +185,30 @@ MYINVESTOR_HEADERS = ['Fecha de operación', 'Fecha de valor', 'Concepto', 'Impo
 def test_parse_myinvestor_csv():
     text = csv_text(MYINVESTOR_HEADERS, [
         ['02/01/2026', '02/01/2026', 'Transferencia desde Revolut', '1.234,56', 'EUR'],
-        ['31/01/2026', '01/02/2026', 'Intereses', '0,42', 'EUR'],
+        ['31/01/2026', '01/02/2026', 'PERIODO 01/01/2026 31/01/2026', '0,42', 'EUR'],
         ['05/02/2026', '05/02/2026', 'Traspaso a cuenta', '-500,00', 'EUR'],
         ['05/02/2026', '05/02/2026', 'Traspaso a cuenta', '-500,00', 'EUR'],
+        ['06/02/2026', '06/02/2026', 'ADM0000 ABONO PLAN AMIGO', '25', 'EUR'],
+        ['06/02/2026', '06/02/2026', 'ADM0000 RETEN PLAN AMIGO', '-4,75', 'EUR'],
         ['', '06/02/2026', 'Sin fecha', '1,00', 'EUR'],
         ['07/02/2026', '07/02/2026', 'Importe roto', 'n/a', 'EUR'],
     ], delimiter=';')
     result = ft.parse_myinvestor_csv(text)
     rows = result['rows']
 
-    assert [(row['date'], row['amount']) for row in rows] == [
-        ('2026-01-02', Decimal('1234.56')),
-        ('2026-01-31', Decimal('0.42')),
-        ('2026-02-05', Decimal('-500.00')),
-        ('2026-02-05', Decimal('-500.00')),
+    # Interest is a (fixed) return, the Plan Amigo bonus promotion income with its
+    # tax withheld; the rest moved money between own accounts.
+    assert [(row['date'], row['amount'], row['transaction_type'], row['category_text']) for row in rows] == [
+        ('2026-01-02', Decimal('1234.56'), 'transfer', ''),
+        ('2026-01-31', Decimal('0.42'), 'income', 'Intereses'),
+        ('2026-02-05', Decimal('-500.00'), 'transfer', ''),
+        ('2026-02-05', Decimal('-500.00'), 'transfer', ''),
+        ('2026-02-06', Decimal('25.00'), 'income', 'Promociones'),
+        ('2026-02-06', Decimal('-4.75'), 'expense', 'Impuestos'),
     ]
-    # The account only moved money between own accounts: interest included, all transfers.
-    assert {row['transaction_type'] for row in rows} == {'transfer'}
     assert result['skipped'] == {'NO_DATE': 1, 'BAD_AMOUNT': 1}
     ids = [row['id_transaction'] for row in rows]
-    assert len(set(ids)) == 4 and all(id_.startswith('myi_') for id_ in ids)
+    assert len(set(ids)) == 6 and all(id_.startswith('myi_') for id_ in ids)
     # Same file, same ids: re-imports update rather than duplicate.
     assert [row['id_transaction'] for row in ft.parse_myinvestor_csv(text)['rows']] == ids
 

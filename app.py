@@ -181,7 +181,7 @@ BANK_IMPORT_SOURCES = {
                              '"Fondos Monetarios Flexibles" holding per currency, valued at Revolut\'s balance',
         # The Iberia Cards bill is debited from Revolut EUR; without this the
         # charges (imported from the statements) would be double-counted.
-        # MyInvestor movements are all internal transfers (see parse_myinvestor_csv).
+        # Money sent to MyInvestor is an internal transfer.
         'default_transfer_patterns': ['Iberia Cards', 'MyInvestor'],
     },
     'trade_republic': {
@@ -4477,12 +4477,14 @@ def parse_b100_csv(csv_text):
         concepto = (row.get('Concepto') or '').strip()
         saldo = (row.get('Saldo tras operación') or '').strip()
 
-        # B100's automatic-savings moves are internal: keep them out of
-        # income/expense reports (same decision as Revolut vault transfers).
+        # B100's automatic-savings moves go to its savings pocket, whose side
+        # isn't exported. The app account covers the whole bank (the closing
+        # transfer to MyInvestor emptied current account and pocket together),
+        # so the moves are left out instead of draining the balance.
         if B100_INTERNAL_SAVE_RE.search(f'{detalle} {concepto}'):
-            transaction_type = 'transfer'
-        else:
-            transaction_type = 'income' if amount >= 0 else 'expense'
+            skipped['SAVINGS_POCKET'] += 1
+            continue
+        transaction_type = 'income' if amount >= 0 else 'expense'
 
         key = (date, str(amount), detalle, concepto, saldo)
         occurrences[key] += 1
@@ -4503,6 +4505,13 @@ def parse_b100_csv(csv_text):
         })
 
     return {'rows': rows, 'investment_rows': [], 'skipped': dict(skipped)}
+
+
+# Monthly interest ('PERIODO 01/07/2026 31/07/2026') and the Plan Amigo
+# referral bonus with its withholding ('ADM0000 ABONO/RETEN PLAN AMIGO').
+MYINVESTOR_INTEREST_RE = re.compile(r'^(PERIODO\b|INTERES)', re.IGNORECASE)
+MYINVESTOR_BONUS_RE = re.compile(r'PLAN AMIGO', re.IGNORECASE)
+MYINVESTOR_BONUS_TAX_RE = re.compile(r'RETEN.*PLAN AMIGO', re.IGNORECASE)
 
 
 def parse_myinvestor_csv(csv_text):
@@ -4535,17 +4544,26 @@ def parse_myinvestor_csv(csv_text):
         key = (date, fecha_valor, concepto, str(amount))
         occurrences[key] += 1
 
+        # Interest is a fixed return; the Plan Amigo bonus is promotion income
+        # (not a return) with its tax withheld. Everything else moved money
+        # between the user's own accounts.
+        if MYINVESTOR_INTEREST_RE.search(concepto) and amount > 0:
+            transaction_type, category_text = 'income', 'Intereses'
+        elif MYINVESTOR_BONUS_TAX_RE.search(concepto):
+            transaction_type, category_text = 'expense', 'Impuestos'
+        elif MYINVESTOR_BONUS_RE.search(concepto):
+            transaction_type, category_text = 'income', 'Promociones'
+        else:
+            transaction_type, category_text = 'transfer', ''
+
         rows.append({
             'id_transaction': synthetic_bank_id('myi', *key, occurrences[key]),
             'legacy_id': None,
             'date': date,
             'amount': amount,
-            # The account only moved money between the user's own accounts, so
-            # every row (interest and Plan Amigo included) is kept out of
-            # income/expense reports by user decision.
-            'transaction_type': 'transfer',
+            'transaction_type': transaction_type,
             'currency': normalize_currency(row.get('Divisa')),
-            'category_text': '',
+            'category_text': category_text,
             'description': concepto,
             'payee': '',
         })
