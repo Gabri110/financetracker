@@ -70,7 +70,7 @@ def test_chart_data_is_json(client, db, user_id):
         'description': 'Food', 'payee': '', 'date': datetime.now().strftime('%Y-%m-%d'),
     })
     html = client.get('/dashboard').get_data(as_text=True)
-    assert 'data: [12.5],' in html
+    assert 'expenses: [12.5],' in html
 
 
 def test_login_required(app):

@@ -380,13 +380,34 @@ def normalize_currency(currency):
     return normalized
 
 
+def round_money(amount):
+    """Amount rounded to cents; adding 0.0 turns -0.0 into 0.0, so it never shows as -0.00."""
+    return round(float(amount or 0), 2) + 0.0
+
+
+def format_amount(amount):
+    return f"{round_money(amount):,.2f}"
+
+
 def format_currency(amount, currency):
     normalized = normalize_currency(currency)
     symbol = SYMBOL_BY_CURRENCY.get(normalized, normalized)
-    return f"{symbol}{float(amount):,.2f}"
+    return f"{symbol}{format_amount(amount)}"
+
+
+def balance_class(amount):
+    """Green above zero, red below, plain text at 0.00."""
+    value = round_money(amount)
+    return 'text-success' if value > 0 else 'text-danger' if value < 0 else ''
 
 
 app.jinja_env.globals['format_currency'] = format_currency
+app.jinja_env.globals['format_amount'] = format_amount
+app.jinja_env.globals['balance_class'] = balance_class
+# Colours for chart series that have none of their own (asset classes, holdings).
+app.jinja_env.globals['chart_palette'] = [
+    '#3498db', '#27ae60', '#f39c12', '#9b59b6', '#1abc9c', '#e67e22', '#34495e', '#e84393', '#16a085', '#7f8c8d',
+]
 
 # Database helper functions
 def get_db():
@@ -547,6 +568,17 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users (id),
             FOREIGN KEY (holding_id) REFERENCES investment_holdings (id)
+        );
+
+        CREATE TABLE IF NOT EXISTS portfolio_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            snapshot_date DATE NOT NULL,
+            total_value REAL NOT NULL,
+            invested_value REAL NOT NULL,
+            currency TEXT NOT NULL,
+            UNIQUE (user_id, snapshot_date),
+            FOREIGN KEY (user_id) REFERENCES users (id)
         );
 
         CREATE TABLE IF NOT EXISTS market_symbol_cache (
@@ -2158,43 +2190,166 @@ def get_accounts_with_balances(db, user_id):
     ''', (user_id,)).fetchall()
 
 
-def monthly_income_expense(db, user_id, base_currency, start_date=None, month=None):
-    """[{month, income, expenses}] in base currency, oldest first: every month from
-    start_date on, or just `month` (YYYY-MM)."""
-    if month:
-        condition, param = "strftime('%Y-%m', t.date) = ?", month
+def shift_month(month, offset):
+    """'YYYY-MM' moved `offset` months (negative goes back)."""
+    index = int(month[:4]) * 12 + int(month[5:7]) - 1 + offset
+    return f'{index // 12:04d}-{index % 12 + 1:02d}'
+
+
+def month_span(start_month, end_month):
+    """Every 'YYYY-MM' from start_month to end_month, both included."""
+    months = []
+    while start_month <= end_month:
+        months.append(start_month)
+        start_month = shift_month(start_month, 1)
+    return months
+
+
+def month_date_range(months):
+    """(first day, first day after) of consecutive months, for `t.date >= ? AND t.date < ?`."""
+    return months[0] + '-01', shift_month(months[-1], 1) + '-01'
+
+
+# Income and spending leave out transfers: the 'transfer' rows, and also income or
+# expense rows filed under a transfer category (an explicit type in an imported file,
+# or a row edited by hand), which are money moving between pockets, not spent or earned.
+CASH_FLOW_ROW_SQL = '''t.transaction_type IN ('income', 'expense')
+    AND NOT EXISTS (SELECT 1 FROM categories tc
+                    WHERE tc.id = t.category_id AND tc.category_type = 'transfer')'''
+
+
+def first_cash_flow_month(db, user_id):
+    """Month of the first income or expense, or None."""
+    row = db.execute(f'''
+        SELECT MIN(t.date) AS first_date FROM transactions t
+        WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL}
+    ''', (user_id,)).fetchone()
+    return row['first_date'][:7] if row and row['first_date'] else None
+
+
+def monthly_cash_flow(db, user_id, base_currency, months):
+    """[{month, income, expenses, savings}] in base currency for consecutive months
+    (oldest first), empty months as zeros. Transfers are neither income nor spending."""
+    totals = {month: {'month': month, 'income': 0.0, 'expenses': 0.0} for month in months}
+    if months:
+        rows = db.execute(f'''
+            SELECT strftime('%Y-%m', t.date) AS month, t.transaction_type, t.amount, a.currency AS account_currency
+            FROM transactions t
+            JOIN accounts a ON t.account_id = a.id
+            WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL} AND t.date >= ? AND t.date < ?
+        ''', (user_id, *month_date_range(months))).fetchall()
+        for row in rows:
+            entry = totals[row['month']]
+            converted = convert_amount(db, row['amount'], row['account_currency'], base_currency)
+            entry['income' if row['transaction_type'] == 'income' else 'expenses'] += converted
+    for entry in totals.values():
+        entry['savings'] = entry['income'] - entry['expenses']
+    return list(totals.values())
+
+
+def cash_flow_summary(months):
+    """Totals, monthly averages and savings rate of monthly_cash_flow rows."""
+    income = sum(month['income'] for month in months)
+    expenses = sum(month['expenses'] for month in months)
+    count = len(months) or 1
+    return {
+        'months': len(months),
+        'income': income,
+        'expenses': expenses,
+        'savings': income - expenses,
+        'avg_income': income / count,
+        'avg_expenses': expenses / count,
+        'avg_savings': (income - expenses) / count,
+        'savings_rate': (income - expenses) / income * 100 if income > 0 else None,
+    }
+
+
+def complete_months(start_month, end_month, current_month, first_month):
+    """The months between start and end (both included) that are over and have data
+    around them: not before first_month, not the current month or later. When none is
+    over yet, the current month alone, so a brand-new period still shows something."""
+    start_month = max(start_month, first_month)
+    months = month_span(start_month, min(end_month, shift_month(current_month, -1)))
+    if not months and start_month <= current_month <= end_month:
+        months = [current_month]
+    return months
+
+
+def cash_flow_period(db, user_id, period, current_month):
+    """Months a cash-flow view covers: `period` is '12m' (the last 12 complete months)
+    or a year 'YYYY'. Averages only use complete months; the chart adds the month in
+    progress. Returns {key, label, months, chart_months, years}."""
+    # min(): a future-dated row mustn't start the period after today.
+    first_month = min(first_cash_flow_month(db, user_id) or current_month, current_month)
+    years = [str(year) for year in range(int(current_month[:4]), int(first_month[:4]) - 1, -1)]
+    if period in years:
+        months = complete_months(f'{period}-01', f'{period}-12', current_month, first_month)
+        chart_months = month_span(months[0], min(f'{period}-12', current_month)) if months else []
+        label = period
     else:
-        condition, param = 't.date >= ?', start_date
+        period = '12m'
+        months = complete_months(shift_month(current_month, -12), current_month, current_month, first_month)
+        chart_months = month_span(months[0], current_month)
+        label = 'Last 12 months'
+    return {'key': period, 'label': label, 'months': months, 'chart_months': chart_months, 'years': years}
+
+
+def yearly_cash_flow(db, user_id, base_currency, current_month):
+    """One cash_flow_summary per calendar year with data, newest first, over each year's
+    complete months (a year that isn't over, or started mid-year, averages fewer)."""
+    first_month = first_cash_flow_month(db, user_id)
+    if not first_month:
+        return []
+    first_month = min(first_month, current_month)
+    by_month = {row['month']: row for row in
+                monthly_cash_flow(db, user_id, base_currency, month_span(first_month, current_month))}
+    years = []
+    for year in range(int(current_month[:4]), int(first_month[:4]) - 1, -1):
+        months = complete_months(f'{year}-01', f'{year}-12', current_month, first_month)
+        summary = cash_flow_summary([by_month[month] for month in months])
+        summary['year'] = str(year)
+        summary['partial'] = len(months) < 12
+        years.append(summary)
+    return years
+
+
+def category_totals(db, user_id, base_currency, months, transaction_type='expense'):
+    """Income or expense per category over consecutive months, largest first:
+    {name, icon, color, total, monthly_avg, share_pct}. Rows without a category are
+    one 'Uncategorized' entry, so the totals add up to the period's."""
+    if not months:
+        return []
     rows = db.execute(f'''
-        SELECT strftime('%Y-%m', t.date) AS month, t.transaction_type, t.amount, a.currency AS account_currency
-        FROM transactions t
-        JOIN accounts a ON t.account_id = a.id
-        WHERE t.user_id = ? AND t.transaction_type IN ('income', 'expense') AND {condition}
-    ''', (user_id, param)).fetchall()
-
-    totals = {}
-    for row in rows:
-        entry = totals.setdefault(row['month'], {'month': row['month'], 'income': 0.0, 'expenses': 0.0})
-        converted = convert_amount(db, row['amount'], row['account_currency'], base_currency)
-        entry['income' if row['transaction_type'] == 'income' else 'expenses'] += converted
-    return [totals[key] for key in sorted(totals)]
-
-
-def expense_totals_by_category(db, user_id, base_currency, month):
-    """Expense spending per category for one month (YYYY-MM), largest first."""
-    rows = db.execute('''
         SELECT c.id, c.name, c.icon, c.color, t.amount, a.currency AS account_currency
         FROM transactions t
-        JOIN categories c ON t.category_id = c.id AND c.user_id = t.user_id
+        LEFT JOIN categories c ON t.category_id = c.id AND c.user_id = t.user_id
         JOIN accounts a ON t.account_id = a.id
-        WHERE t.user_id = ? AND t.transaction_type = 'expense' AND strftime('%Y-%m', t.date) = ?
-    ''', (user_id, month)).fetchall()
+        WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL} AND t.transaction_type = ? AND t.date >= ? AND t.date < ?
+    ''', (user_id, transaction_type, *month_date_range(months))).fetchall()
 
     totals = {}
     for row in rows:
-        entry = totals.setdefault(row['id'], {'name': row['name'], 'icon': row['icon'], 'color': row['color'], 'total': 0.0})
+        entry = totals.setdefault(row['id'], {
+            'name': row['name'] or 'Uncategorized', 'icon': row['icon'] or '❔',
+            'color': row['color'] or '#adb5bd', 'total': 0.0,
+        })
         entry['total'] += convert_amount(db, row['amount'], row['account_currency'], base_currency)
+    grand_total = sum(entry['total'] for entry in totals.values())
+    for entry in totals.values():
+        entry['monthly_avg'] = entry['total'] / len(months)
+        entry['share_pct'] = entry['total'] / grand_total * 100 if grand_total > 0 else 0.0
     return sorted(totals.values(), key=lambda item: item['total'], reverse=True)
+
+
+def top_categories(categories, limit):
+    """The first `limit` of category_totals, the rest summed into one 'Other' entry."""
+    if len(categories) <= limit:
+        return categories
+    rest = categories[limit - 1:]
+    other = {'name': 'Other', 'icon': '➕', 'color': '#ced4da'}
+    for key in ('total', 'monthly_avg', 'share_pct'):
+        other[key] = sum(entry[key] for entry in rest)
+    return categories[:limit - 1] + [other]
 
 
 def get_account_current_balance(db, user_id, account_id):
@@ -2604,6 +2759,12 @@ def build_investment_dashboard_data(db, user_id, base_currency):
         normalized_holdings.append(item)
 
     unrealized_gain = total_portfolio_value - invested_capital
+    total_return = sum(item['total_return_abs_base'] for item in normalized_holdings)
+    ytd_return = sum(item['ytd_return_base'] for item in normalized_holdings)
+    for item in normalized_holdings:
+        item['weight_pct'] = (item['current_value_base'] / total_portfolio_value * 100
+                              if total_portfolio_value > 0 else 0.0)
+    normalized_holdings.sort(key=lambda item: item['current_value_base'], reverse=True)
 
     # Same accounts as the holdings above (an operation goes by its holding's current
     # account, so a moved holding keeps its returns): operations of accounts kept off
@@ -2693,10 +2854,49 @@ def build_investment_dashboard_data(db, user_id, base_currency):
         'total_portfolio_value': total_portfolio_value,
         'invested_capital': invested_capital,
         'unrealized_gain': unrealized_gain,
+        # Unrealized + realized + dividends of every holding, on the money in them now.
+        'total_return': total_return,
+        'total_return_pct': total_return / invested_capital * 100 if invested_capital > 0 else None,
+        'ytd_return': ytd_return,
+        'ytd_return_pct': ytd_return / invested_capital * 100 if invested_capital > 0 else None,
         'realized_gain': realized_gain,
         'dividend_mtd': dividend_mtd,
         'dividend_ytd': dividend_ytd,
     }
+
+
+def record_portfolio_history(db, user_id, base_currency, investment_data):
+    """Today's portfolio value and invested capital, one row a day (the day's last look
+    wins), so their evolution can be charted. Not recorded while a rate is missing: the
+    1:1 fallback would store a wrong value."""
+    if not investment_data['holdings'] or g.get('missing_rates'):
+        return
+    db.execute(
+        '''INSERT INTO portfolio_history (user_id, snapshot_date, total_value, invested_value, currency)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (user_id, snapshot_date) DO UPDATE SET
+               total_value = excluded.total_value, invested_value = excluded.invested_value,
+               currency = excluded.currency''',
+        (user_id, datetime.now().strftime('%Y-%m-%d'), round(investment_data['total_portfolio_value'], 2),
+         round(investment_data['invested_capital'], 2), base_currency),
+    )
+    db.commit()
+
+
+def portfolio_history_points(db, user_id, base_currency):
+    """[{date, value, invested}] of portfolio_history in base currency, oldest first."""
+    return [
+        {
+            'date': row['snapshot_date'],
+            'value': convert_amount(db, row['total_value'], row['currency'], base_currency),
+            'invested': convert_amount(db, row['invested_value'], row['currency'], base_currency),
+        }
+        for row in db.execute(
+            '''SELECT snapshot_date, total_value, invested_value, currency FROM portfolio_history
+               WHERE user_id = ? ORDER BY snapshot_date''',
+            (user_id,),
+        )
+    ]
 
 
 # User class for Flask-Login
@@ -2955,51 +3155,51 @@ def health_check():
 @app.route('/dashboard')
 @login_required
 def dashboard():
+    """The overview: what comes in, goes out and is saved, and how the money is invested."""
     db = get_db()
-    base_currency = get_user_base_currency(current_user.id)
+    uid = current_user.id
+    base_currency = get_user_base_currency(uid)
     ensure_daily_rates(db, base_currency)
 
     accounts = [
-        acc for acc in get_accounts_with_balances(db, current_user.id)
+        acc for acc in get_accounts_with_balances(db, uid)
         if not acc['hidden_from_dashboard'] and not is_investment_portfolio(acc)
     ]
-
-    # Calculate total balance in user base currency.
-    total_balance = sum(
+    cash_balance = sum(
         convert_amount(db, acc['calculated_balance'], acc['currency'], base_currency)
         for acc in accounts
     )
 
-    # Get recent transactions
-    recent_transactions = db.execute('''
-         SELECT t.*, a.name as account_name, a.currency as account_currency,
-             c.name as category_name, c.icon as category_icon
-        FROM transactions t
-        JOIN accounts a ON t.account_id = a.id
-        LEFT JOIN categories c ON t.category_id = c.id
-        WHERE t.user_id = ?
-        ORDER BY t.date DESC, t.id DESC
-        LIMIT 10
-    ''', (current_user.id,)).fetchall()
-
     current_month = datetime.now().strftime('%Y-%m')
-    this_month = monthly_income_expense(db, current_user.id, base_currency, month=current_month)
-    monthly_income = this_month[0]['income'] if this_month else 0.0
-    monthly_expenses = this_month[0]['expenses'] if this_month else 0.0
+    period = cash_flow_period(db, uid, '12m', current_month)
+    chart_data = monthly_cash_flow(db, uid, base_currency, period['chart_months'])
+    year_summary = cash_flow_summary([row for row in chart_data if row['month'] in period['months']])
+    this_month = monthly_cash_flow(db, uid, base_currency, [current_month])[0]
+    spending = top_categories(category_totals(db, uid, base_currency, period['months']), 8)
 
-    category_spending = [
-        item for item in expense_totals_by_category(db, current_user.id, base_currency, current_month)
-        if item['total'] > 0
-    ][:5]
+    investment_data = build_investment_dashboard_data(db, uid, base_currency)
+    record_portfolio_history(db, uid, base_currency, investment_data)
+    # A holding linked to a cash account is worth that account's balance, which the
+    # cash total already holds: count it once.
+    counted_ids = {acc['id'] for acc in accounts}
+    linked_counted = sum(item['current_value_base'] for item in investment_data['holdings']
+                         if item['linked_account_id'] in counted_ids)
 
     return render_template('dashboard.html',
-                         accounts=accounts,
-                         total_balance=total_balance,
-                         recent_transactions=recent_transactions,
-                         monthly_income=monthly_income,
-                         monthly_expenses=monthly_expenses,
-                         category_spending=category_spending,
-                         base_currency=base_currency)
+                           accounts=accounts,
+                           cash_balance=cash_balance,
+                           net_worth=cash_balance + investment_data['total_portfolio_value'] - linked_counted,
+                           period=period,
+                           chart_data=chart_data,
+                           year_summary=year_summary,
+                           this_month=this_month,
+                           spending=spending,
+                           investments=investment_data,
+                           top_holdings=[item for item in investment_data['holdings']
+                                         if item['current_value_base'] > 0][:6],
+                           history_points=portfolio_history_points(db, uid, base_currency),
+                           current_month=current_month,
+                           base_currency=base_currency)
 
 
 # Account routes
@@ -3141,11 +3341,13 @@ def investments():
 
     investment_accounts = get_investment_accounts(db, current_user.id)
     dashboard_data = build_investment_dashboard_data(db, current_user.id, base_currency)
+    record_portfolio_history(db, current_user.id, base_currency, dashboard_data)
 
     return render_template(
         'investments.html',
         investment_accounts=investment_accounts,
         base_currency=base_currency,
+        history_points=portfolio_history_points(db, current_user.id, base_currency),
         asset_classes=INVESTMENT_ASSET_CLASSES,
         market_syncable_classes=INVESTMENT_MARKET_SYNCABLE_CLASSES,
         today=datetime.now().strftime('%Y-%m-%d'),
@@ -8295,64 +8497,44 @@ def delete_budget(budget_id):
 @app.route('/reports')
 @login_required
 def reports():
+    """Income & Spending over a period: the last 12 complete months or a calendar year."""
     db = get_db()
-    base_currency = get_user_base_currency(current_user.id)
+    uid = current_user.id
+    base_currency = get_user_base_currency(uid)
     ensure_daily_rates(db, base_currency)
 
-    # Monthly chart covers the current month and the five before it.
-    end_date = datetime.now()
-    first_month = end_date.year * 12 + end_date.month - 1 - 5
-    start_date = datetime(first_month // 12, first_month % 12 + 1, 1)
-    monthly_data = monthly_income_expense(
-        db, current_user.id, base_currency, start_date=start_date.strftime('%Y-%m-%d')
-    )
+    current_month = datetime.now().strftime('%Y-%m')
+    period = cash_flow_period(db, uid, request.args.get('period', '12m'), current_month)
+    chart_data = monthly_cash_flow(db, uid, base_currency, period['chart_months'])
+    summary = cash_flow_summary([row for row in chart_data if row['month'] in period['months']])
+    expense_categories = category_totals(db, uid, base_currency, period['months'])
+    income_categories = category_totals(db, uid, base_currency, period['months'], 'income')
 
-    # Get selected month for category breakdown (default: current month)
-    current_month = end_date.strftime('%Y-%m')
-    selected_month = request.args.get('month', current_month)
-
-    # Get list of available months for the dropdown
-    available_months = db.execute('''
-        SELECT DISTINCT strftime('%Y-%m', date) as month
-        FROM transactions
-        WHERE user_id = ?
-        ORDER BY month DESC
-    ''', (current_user.id,)).fetchall()
-
-    category_data = expense_totals_by_category(db, current_user.id, base_currency, selected_month)
-
-    payee_rows = db.execute('''
-        SELECT COALESCE(t.payee, '') as payee, t.amount, a.currency as account_currency
-        FROM transactions t
-        JOIN accounts a ON t.account_id = a.id
-        WHERE t.user_id = ?
-          AND t.transaction_type = 'expense'
-          AND t.payee != ''
-          AND t.payee IS NOT NULL
-    ''', (current_user.id,)).fetchall()
-
-    payee_map = {}
-    for row in payee_rows:
-        payee = row['payee']
-        if payee not in payee_map:
-            payee_map[payee] = {'payee': payee, 'total': 0.0, 'count': 0}
-        payee_map[payee]['total'] += convert_amount(
-            db,
-            row['amount'],
-            row['account_currency'],
-            base_currency,
-        )
-        payee_map[payee]['count'] += 1
-
-    top_payees = sorted(payee_map.values(), key=lambda item: item['total'], reverse=True)[:10]
+    top_payees = []
+    if period['months']:
+        payee_map = {}
+        for row in db.execute(f'''
+            SELECT t.payee, t.amount, a.currency AS account_currency
+            FROM transactions t
+            JOIN accounts a ON t.account_id = a.id
+            WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL} AND t.transaction_type = 'expense'
+              AND t.payee IS NOT NULL AND t.payee != '' AND t.date >= ? AND t.date < ?
+        ''', (uid, *month_date_range(period['months']))).fetchall():
+            entry = payee_map.setdefault(row['payee'], {'payee': row['payee'], 'total': 0.0, 'count': 0})
+            entry['total'] += convert_amount(db, row['amount'], row['account_currency'], base_currency)
+            entry['count'] += 1
+        top_payees = sorted(payee_map.values(), key=lambda item: item['total'], reverse=True)[:10]
 
     return render_template('reports.html',
-                         monthly_data=monthly_data,
-                         category_data=category_data,
-                         top_payees=top_payees,
-                         selected_month=selected_month,
-                         available_months=available_months,
-                         base_currency=base_currency)
+                           period=period,
+                           chart_data=chart_data,
+                           summary=summary,
+                           yearly=yearly_cash_flow(db, uid, base_currency, current_month),
+                           expense_categories=expense_categories,
+                           income_categories=income_categories,
+                           top_payees=top_payees,
+                           current_month=current_month,
+                           base_currency=base_currency)
 
 
 @app.errorhandler(413)

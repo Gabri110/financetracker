@@ -3,9 +3,9 @@
 {% block title %}Investments - Personal Finance{% endblock %}
 
 {% block content %}
-<div class="page-header d-flex justify-content-between align-items-center">
+<div class="page-header d-flex flex-wrap justify-content-between align-items-center gap-2">
     <h1><i class="bi bi-graph-up-arrow"></i> Investments</h1>
-    <div class="d-flex gap-2">
+    <div class="d-flex flex-wrap gap-2">
         <form method="POST" action="{{ url_for('sync_all_investment_prices') }}" class="d-inline">
             <button type="submit" class="btn btn-outline-secondary">
                 <i class="bi bi-arrow-repeat"></i> Sync Market Prices
@@ -20,34 +20,45 @@
     </div>
 </div>
 
-<div class="row mb-4">
+{% macro pct(value) %}{% if value is none %}n/a{% else %}{{ '%+.2f' % value }}%{% endif %}{% endmacro %}
+{% set live_holdings = holdings | selectattr('current_value_base', 'gt', 0) | list %}
+{% set return_holdings = live_holdings | rejectattr('total_return_pct', 'none') | sort(attribute='total_return_pct', reverse=True) | list %}
+
+<div class="row mb-2">
     <div class="col-md-4 col-xl-2 mb-3">
         <div class="card stat-card h-100">
             <div class="stat-label">Portfolio Value</div>
-            <div class="stat-value text-primary">{{ format_currency(total_portfolio_value, base_currency) }}</div>
-            <small class="text-muted">Base {{ base_currency }}</small>
+            <div class="stat-value stat-value-sm text-primary">{{ format_currency(total_portfolio_value, base_currency) }}</div>
+            <small class="text-muted">{{ live_holdings | length }} holdings</small>
         </div>
     </div>
     <div class="col-md-4 col-xl-2 mb-3">
         <div class="card stat-card h-100">
             <div class="stat-label">Invested Capital</div>
-            <div class="stat-value">{{ format_currency(invested_capital, base_currency) }}</div>
+            <div class="stat-value stat-value-sm">{{ format_currency(invested_capital, base_currency) }}</div>
             <small class="text-muted">Cost basis</small>
         </div>
     </div>
     <div class="col-md-4 col-xl-2 mb-3">
         <div class="card stat-card h-100">
-            <div class="stat-label">Unrealized P/L</div>
-            <div class="stat-value {% if unrealized_gain >= 0 %}text-success{% else %}text-danger{% endif %}">
-                {{ format_currency(unrealized_gain, base_currency) }}
-            </div>
-            <small class="text-muted">Mark-to-market</small>
+            <div class="stat-label">Total P/L</div>
+            <div class="stat-value stat-value-sm {{ balance_class(total_return) }}">{{ format_currency(total_return, base_currency) }}</div>
+            <small class="{{ balance_class(total_return) }}">{{ pct(total_return_pct) }}</small>
+            <small class="text-muted">unrealized {{ format_currency(unrealized_gain, base_currency) }}</small>
+        </div>
+    </div>
+    <div class="col-md-4 col-xl-2 mb-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Return This Year</div>
+            <div class="stat-value stat-value-sm {{ balance_class(ytd_return) }}">{{ format_currency(ytd_return, base_currency) }}</div>
+            <small class="{{ balance_class(ytd_return) }}">{{ pct(ytd_return_pct) }}</small>
+            <small class="text-muted">on invested</small>
         </div>
     </div>
     <div class="col-md-4 col-xl-2 mb-3">
         <div class="card stat-card h-100">
             <div class="stat-label">Realized P/L</div>
-            <div class="stat-value {% if realized_gain >= 0 %}text-success{% else %}text-danger{% endif %}">
+            <div class="stat-value stat-value-sm {{ balance_class(realized_gain) }}">
                 {{ format_currency(realized_gain, base_currency) }}
             </div>
             <small class="text-muted">Closed operations</small>
@@ -55,66 +66,61 @@
     </div>
     <div class="col-md-4 col-xl-2 mb-3">
         <div class="card stat-card h-100">
-            <div class="stat-label">Dividends &amp; interest MTD</div>
-            <div class="stat-value text-success">{{ format_currency(dividend_mtd, base_currency) }}</div>
-            <small class="text-muted">Current month</small>
+            <div class="stat-label">Dividends &amp; interest YTD</div>
+            <div class="stat-value stat-value-sm text-success">{{ format_currency(dividend_ytd, base_currency) }}</div>
+            <small class="text-muted">{{ format_currency(dividend_mtd, base_currency) }} this month</small>
         </div>
     </div>
-    <div class="col-md-4 col-xl-2 mb-3">
-        <div class="card stat-card h-100">
-            <div class="stat-label">Dividends &amp; interest YTD</div>
-            <div class="stat-value text-success">{{ format_currency(dividend_ytd, base_currency) }}</div>
-            <small class="text-muted">Current year</small>
+</div>
+
+{% if live_holdings %}
+<div class="row">
+    <div class="col-lg-4 mb-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-pie-chart"></i> Allocation By Asset Class</div>
+            <div class="card-body"><canvas id="allocationChart" height="240"></canvas></div>
+        </div>
+    </div>
+    <div class="col-lg-4 mb-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-pie-chart-fill"></i> Allocation By Holding</div>
+            <div class="card-body"><canvas id="holdingChart" height="240"></canvas></div>
+        </div>
+    </div>
+    <div class="col-lg-4 mb-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-percent"></i> Total Return By Holding</div>
+            <div class="card-body">
+                <div style="position: relative; height: {{ [240, 34 * return_holdings | length + 40] | max }}px;">
+                    <canvas id="returnChart"></canvas>
+                </div>
+            </div>
         </div>
     </div>
 </div>
 
 <div class="row">
-    <div class="col-lg-12 mb-4">
+    <div class="col-12 mb-4">
         <div class="card">
-            <div class="card-header"><i class="bi bi-bank"></i> Investment Accounts</div>
+            <div class="card-header"><i class="bi bi-activity"></i> Value vs Invested <small class="text-muted fw-normal">&middot; recorded daily</small></div>
             <div class="card-body">
-                {% if investment_accounts %}
-                <div class="table-responsive">
-                    <table class="table table-sm align-middle">
-                        <thead>
-                            <tr>
-                                <th>Name</th>
-                                <th>Income Profile</th>
-                                <th>Currency</th>
-                                <th class="text-end">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {% for account in investment_accounts %}
-                            <tr>
-                                <td>{{ account.name }}</td>
-                                <td>{{ (account.income_profile or 'n/a') | capitalize }}</td>
-                                <td>{{ account.currency }}</td>
-                                <td class="text-end">
-                                    <a href="{{ url_for('edit_investment_account', account_id=account.id) }}" class="btn btn-sm btn-outline-secondary">Edit</a>
-                                    <form method="POST" action="{{ url_for('delete_investment_account', account_id=account.id) }}" class="d-inline"
-                                          onsubmit="return confirm('Delete this investment account?');">
-                                        <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
-                                    </form>
-                                </td>
-                            </tr>
-                            {% endfor %}
-                        </tbody>
-                    </table>
-                </div>
+                {% if history_points | length > 1 %}
+                <canvas id="historyChart" height="70"></canvas>
                 {% else %}
                 <div class="empty-state py-4">
-                    <i class="bi bi-bank"></i>
-                    <p>No investment accounts yet.</p>
+                    <i class="bi bi-activity"></i>
+                    <p>The portfolio's value and invested capital are recorded once a day from today: the chart fills in as days go by.</p>
                 </div>
                 {% endif %}
             </div>
         </div>
     </div>
+</div>
+{% endif %}
 
-    <div class="col-lg-8 mb-4">
-        <div class="card h-100">
+<div class="row">
+    <div class="col-12 mb-4" id="holdings">
+        <div class="card">
             <div class="card-header d-flex justify-content-between align-items-center">
                 <span><i class="bi bi-grid"></i> Holdings</span>
                 <a href="{{ url_for('add_investment_operation') }}" class="btn btn-sm btn-outline-primary">Add Operation</a>
@@ -130,6 +136,7 @@
                                 <th>Account</th>
                                 <th class="text-end">Value Invested</th>
                                 <th class="text-end">Current Value</th>
+                                <th class="text-end">Weight</th>
                                 <th class="text-end">Total Return</th>
                                 <th class="text-end">YTD Return</th>
                                 <th></th>
@@ -161,6 +168,7 @@
                                 <td class="text-end">
                                     {{ format_currency(holding.current_value_base, base_currency) }}
                                 </td>
+                                <td class="text-end">{{ '%.1f' % holding.weight_pct }}%</td>
                                 <td class="text-end {% if holding.total_return_abs_base >= 0 %}text-success{% else %}text-danger{% endif %}">
                                     {{ format_currency(holding.total_return_abs_base, base_currency) }}
                                     <br>
@@ -209,21 +217,53 @@
         </div>
     </div>
 
-    <div class="col-lg-4 mb-4">
-        <div class="card mb-4">
-            <div class="card-header"><i class="bi bi-pie-chart"></i> Allocation By Asset Class</div>
+</div>
+
+<div class="row">
+    <div class="col-lg-8 mb-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-bank"></i> Investment Accounts</div>
             <div class="card-body">
-                {% if allocation_data %}
-                <canvas id="allocationChart" height="220"></canvas>
+                {% if investment_accounts %}
+                <div class="table-responsive">
+                    <table class="table table-sm align-middle">
+                        <thead>
+                            <tr>
+                                <th>Name</th>
+                                <th>Income Profile</th>
+                                <th>Currency</th>
+                                <th class="text-end">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for account in investment_accounts %}
+                            <tr>
+                                <td>{{ account.name }}</td>
+                                <td>{{ (account.income_profile or 'n/a') | capitalize }}</td>
+                                <td>{{ account.currency }}</td>
+                                <td class="text-end">
+                                    <a href="{{ url_for('edit_investment_account', account_id=account.id) }}" class="btn btn-sm btn-outline-secondary">Edit</a>
+                                    <form method="POST" action="{{ url_for('delete_investment_account', account_id=account.id) }}" class="d-inline"
+                                          onsubmit="return confirm('Delete this investment account?');">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+                                    </form>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
                 {% else %}
                 <div class="empty-state py-4">
-                    <i class="bi bi-pie-chart"></i>
-                    <p>No allocation data yet.</p>
+                    <i class="bi bi-bank"></i>
+                    <p>No investment accounts yet.</p>
                 </div>
                 {% endif %}
             </div>
         </div>
+    </div>
 
+    <div class="col-lg-4 mb-4">
         <div class="card">
             <div class="card-header"><i class="bi bi-camera"></i> Add Portfolio Snapshot</div>
             <div class="card-body">
@@ -302,7 +342,7 @@
 <div class="row">
     <div class="col-lg-8 mb-4">
         <div class="card">
-            <div class="card-header"><i class="bi bi-activity"></i> Portfolio Performance</div>
+            <div class="card-header"><i class="bi bi-camera"></i> Manual Portfolio Snapshots</div>
             <div class="card-body">
                 {% if performance_points %}
                 <canvas id="performanceChart" height="120"></canvas>
@@ -347,7 +387,17 @@
 {% endblock %}
 
 {% block extra_js %}
-{% if allocation_data %}
+{% set live_holdings = holdings | selectattr('current_value_base', 'gt', 0) | list %}
+{% set return_holdings = live_holdings | rejectattr('total_return_pct', 'none') | sort(attribute='total_return_pct', reverse=True) | list %}
+<script>
+const baseCurrency = {{ base_currency | tojson }};
+const money = (value) => baseCurrency + ' ' + Math.round(value).toLocaleString();
+const shareLabel = (ctx) => {
+    const total = ctx.dataset.data.reduce((a, b) => a + b, 0);
+    return ctx.label + ': ' + money(ctx.parsed) + ' (' + (ctx.parsed / total * 100).toFixed(1) + '%)';
+};
+</script>
+{% if live_holdings %}
 <script>
 const allocationCtx = document.getElementById('allocationChart').getContext('2d');
 new Chart(allocationCtx, {
@@ -356,7 +406,7 @@ new Chart(allocationCtx, {
         labels: {{ allocation_data | map(attribute='asset_class') | list | tojson }},
         datasets: [{
             data: {{ allocation_data | map(attribute='total') | list | tojson }},
-            backgroundColor: ['#1f77b4', '#2ca02c', '#ff7f0e', '#17becf', '#9467bd'],
+            backgroundColor: {{ chart_palette | tojson }},
             borderWidth: 0
         }]
     },
@@ -365,8 +415,75 @@ new Chart(allocationCtx, {
         plugins: {
             legend: {
                 position: 'bottom'
-            }
+            },
+            tooltip: {callbacks: {label: shareLabel}}
         }
+    }
+});
+
+new Chart(document.getElementById('holdingChart'), {
+    type: 'doughnut',
+    data: {
+        labels: {{ live_holdings | map(attribute='asset_name') | list | tojson }},
+        datasets: [{
+            data: {{ live_holdings | map(attribute='current_value_base') | list | tojson }},
+            backgroundColor: {{ chart_palette | tojson }},
+            borderWidth: 0
+        }]
+    },
+    options: {
+        responsive: true,
+        plugins: {
+            legend: {position: 'bottom', labels: {boxWidth: 12}},
+            tooltip: {callbacks: {label: shareLabel}}
+        }
+    }
+});
+
+const returnPcts = {{ return_holdings | map(attribute='total_return_pct') | list | tojson }};
+const returnAmounts = {{ return_holdings | map(attribute='total_return_abs_base') | list | tojson }};
+new Chart(document.getElementById('returnChart'), {
+    type: 'bar',
+    data: {
+        labels: {{ return_holdings | map(attribute='asset_name') | list | tojson }},
+        datasets: [{
+            data: returnPcts,
+            backgroundColor: returnPcts.map((v) => v >= 0 ? 'rgba(39, 174, 96, 0.75)' : 'rgba(231, 76, 60, 0.75)')
+        }]
+    },
+    options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+            legend: {display: false},
+            tooltip: {callbacks: {label: (ctx) => ctx.parsed.x.toFixed(2) + '% (' + money(returnAmounts[ctx.dataIndex]) + ')'}}
+        },
+        scales: {x: {ticks: {callback: (value) => value + '%'}}}
+    }
+});
+</script>
+{% endif %}
+
+{% if live_holdings and history_points | length > 1 %}
+<script>
+new Chart(document.getElementById('historyChart'), {
+    type: 'line',
+    data: {
+        labels: {{ history_points | map(attribute='date') | list | tojson }},
+        datasets: [
+            {label: 'Value', data: {{ history_points | map(attribute='value') | list | tojson }},
+             borderColor: '#3498db', backgroundColor: 'rgba(52, 152, 219, 0.15)', fill: true, tension: 0.2, pointRadius: 0},
+            {label: 'Invested', data: {{ history_points | map(attribute='invested') | list | tojson }},
+             borderColor: '#7f8c8d', borderDash: [5, 4], tension: 0.2, pointRadius: 0}
+        ]
+    },
+    options: {
+        responsive: true,
+        interaction: {mode: 'index', intersect: false},
+        plugins: {legend: {position: 'bottom'},
+                  tooltip: {callbacks: {label: (ctx) => ctx.dataset.label + ': ' + money(ctx.parsed.y)}}},
+        scales: {y: {ticks: {callback: money}}}
     }
 });
 </script>

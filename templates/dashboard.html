@@ -1,188 +1,310 @@
 {% extends "base.html" %}
-{% from '_macros.html' import transaction_amount %}
 
-{% block title %}Dashboard - Personal Finance{% endblock %}
+{% block title %}Overview - Personal Finance{% endblock %}
+
+{% macro pct(value) %}{% if value is none %}n/a{% else %}{{ '%+.1f' % value }}%{% endif %}{% endmacro %}
 
 {% block content %}
-<div class="page-header d-flex justify-content-between align-items-center">
-    <h1><i class="bi bi-speedometer2"></i> Dashboard</h1>
+<div class="page-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <div>
+        <h1 class="mb-0"><i class="bi bi-speedometer2"></i> Overview</h1>
+        <div class="text-muted">
+            Net worth <strong class="text-body">{{ format_currency(net_worth, base_currency) }}</strong>
+            &middot; cash {{ format_currency(cash_balance, base_currency) }}
+            &middot; invested {{ format_currency(investments.total_portfolio_value, base_currency) }}
+        </div>
+    </div>
     <a href="{{ url_for('add_transaction') }}" class="btn btn-primary">
         <i class="bi bi-plus-lg"></i> Add Transaction
     </a>
 </div>
 
-<!-- Stats Cards -->
-<div class="row mb-4">
-    <div class="col-md-4 mb-3">
-        <div class="card stat-card">
-            <div class="d-flex justify-content-between align-items-center">
-                <div>
-                    <div class="stat-label">Total Balance</div>
-                    <div class="stat-value {% if total_balance >= 0 %}text-success{% else %}text-danger{% endif %}">
-                        {{ format_currency(total_balance, base_currency) }}
-                    </div>
-                    <small class="text-muted">Converted to {{ base_currency }}</small>
-                </div>
-                <div class="stat-icon bg-primary bg-opacity-10 text-primary">
-                    <i class="bi bi-wallet2"></i>
-                </div>
+<!-- Cash flow -->
+<div class="d-flex justify-content-between align-items-baseline mt-2 mb-2">
+    <h2 class="h5 mb-0"><i class="bi bi-cash-stack"></i> Cash flow
+        <small class="text-muted fw-normal">&middot; monthly average, {{ period.label | lower }}
+        ({{ year_summary.months }} complete month{{ 's' if year_summary.months != 1 }})</small></h2>
+    <a href="{{ url_for('reports') }}" class="small">Income &amp; Spending <i class="bi bi-arrow-right"></i></a>
+</div>
+<div class="row g-3 mb-3">
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Income / month</div>
+            <div class="stat-value text-success">{{ format_currency(year_summary.avg_income, base_currency) }}</div>
+            <small class="text-muted">{{ format_currency(year_summary.income, base_currency) }} in total</small>
+        </div>
+    </div>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Spending / month</div>
+            <div class="stat-value text-danger">{{ format_currency(year_summary.avg_expenses, base_currency) }}</div>
+            <small class="text-muted">{{ format_currency(year_summary.expenses, base_currency) }} in total</small>
+        </div>
+    </div>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Saved / month</div>
+            <div class="stat-value {{ balance_class(year_summary.avg_savings) }}">{{ format_currency(year_summary.avg_savings, base_currency) }}</div>
+            <small class="text-muted">{{ format_currency(year_summary.savings, base_currency) }} in total</small>
+        </div>
+    </div>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Savings rate</div>
+            <div class="stat-value {{ balance_class(year_summary.savings_rate or 0) }}">
+                {% if year_summary.savings_rate is none %}n/a{% else %}{{ '%.0f' % year_summary.savings_rate }}%{% endif %}
+            </div>
+            <small class="text-muted">of income kept</small>
+        </div>
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body py-2 d-flex flex-wrap gap-4 small">
+        <span class="fw-semibold">This month so far</span>
+        <span>Income <strong class="text-success">{{ format_currency(this_month.income, base_currency) }}</strong></span>
+        <span>Spending <strong class="text-danger">{{ format_currency(this_month.expenses, base_currency) }}</strong></span>
+        <span>Saved <strong class="{{ balance_class(this_month.savings) }}">{{ format_currency(this_month.savings, base_currency) }}</strong></span>
+        <span class="text-muted">vs. {{ format_currency(year_summary.avg_expenses, base_currency) }} average spending</span>
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-lg-7">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-bar-chart"></i> Income, spending and savings by month</div>
+            <div class="card-body">
+                <canvas id="cashFlowChart" height="230"></canvas>
             </div>
         </div>
     </div>
-
-    <div class="col-md-4 mb-3">
-        <div class="card stat-card">
-            <div class="d-flex justify-content-between align-items-center">
-                <div>
-                    <div class="stat-label">Monthly Income</div>
-                    <div class="stat-value text-success">
-                        {{ format_currency(monthly_income, base_currency) }}
+    <div class="col-lg-5">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-pie-chart"></i> Where it goes <small class="text-muted fw-normal">&middot; per month</small></div>
+            <div class="card-body">
+                {% if spending %}
+                {% for cat in spending %}
+                <div class="mb-2">
+                    <div class="d-flex justify-content-between small">
+                        <span>{{ cat.icon }} {{ cat.name }}</span>
+                        <span><strong>{{ format_currency(cat.monthly_avg, base_currency) }}</strong>
+                            <span class="text-muted">&middot; {{ '%.0f' % cat.share_pct }}%</span></span>
                     </div>
-                    <small class="text-muted">Converted to {{ base_currency }}</small>
-                </div>
-                <div class="stat-icon bg-success bg-opacity-10 text-success">
-                    <i class="bi bi-arrow-down-circle"></i>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <div class="col-md-4 mb-3">
-        <div class="card stat-card">
-            <div class="d-flex justify-content-between align-items-center">
-                <div>
-                    <div class="stat-label">Monthly Expenses</div>
-                    <div class="stat-value text-danger">
-                        {{ format_currency(monthly_expenses, base_currency) }}
+                    <div class="progress" style="height: 6px;" role="presentation">
+                        <div class="progress-bar" style="width: {{ '%.1f' % cat.share_pct }}%; background-color: {{ cat.color }};"></div>
                     </div>
-                    <small class="text-muted">Converted to {{ base_currency }}</small>
                 </div>
-                <div class="stat-icon bg-danger bg-opacity-10 text-danger">
-                    <i class="bi bi-arrow-up-circle"></i>
+                {% endfor %}
+                {% else %}
+                <div class="empty-state">
+                    <i class="bi bi-pie-chart"></i>
+                    <p>No spending yet</p>
                 </div>
+                {% endif %}
             </div>
         </div>
     </div>
 </div>
 
-<div class="row">
-    <!-- Accounts Overview -->
-    <div class="col-lg-4 mb-4">
+<!-- Investments -->
+<div class="d-flex justify-content-between align-items-baseline mb-2">
+    <h2 class="h5 mb-0"><i class="bi bi-graph-up-arrow"></i> Investments</h2>
+    <a href="{{ url_for('investments') }}" class="small">Investments <i class="bi bi-arrow-right"></i></a>
+</div>
+{% if investments.holdings %}
+<div class="row g-3 mb-3">
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Portfolio value</div>
+            <div class="stat-value text-primary">{{ format_currency(investments.total_portfolio_value, base_currency) }}</div>
+            <small class="text-muted">{{ investments.holdings | selectattr('current_value_base', 'gt', 0) | list | length }} holdings</small>
+        </div>
+    </div>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Invested</div>
+            <div class="stat-value">{{ format_currency(investments.invested_capital, base_currency) }}</div>
+            <small class="text-muted">Money put in, still invested</small>
+        </div>
+    </div>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Total P&amp;L</div>
+            <div class="stat-value {{ balance_class(investments.total_return) }}">{{ format_currency(investments.total_return, base_currency) }}</div>
+            <small class="{{ balance_class(investments.total_return) }}">{{ pct(investments.total_return_pct) }}</small>
+            <small class="text-muted">incl. realized &amp; dividends</small>
+        </div>
+    </div>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Return this year</div>
+            <div class="stat-value {{ balance_class(investments.ytd_return) }}">{{ format_currency(investments.ytd_return, base_currency) }}</div>
+            <small class="{{ balance_class(investments.ytd_return) }}">{{ pct(investments.ytd_return_pct) }}</small>
+            <small class="text-muted">on invested</small>
+        </div>
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-lg-4">
         <div class="card h-100">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="bi bi-bank"></i> Accounts</span>
-                <a href="{{ url_for('add_account') }}" class="btn btn-sm btn-outline-primary">
-                    <i class="bi bi-plus"></i>
-                </a>
-            </div>
+            <div class="card-header"><i class="bi bi-pie-chart"></i> By asset class</div>
             <div class="card-body">
-                {% if accounts %}
-                    {% for account in accounts %}
-                    <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom">
-                        <div>
-                            <strong>{{ account.name }}</strong>
-                            <br>
-                            <small class="text-muted">{{ account.account_type | capitalize }}</small>
-                        </div>
-                        <div class="text-end">
-                            <span class="{% if account.calculated_balance >= 0 %}text-success{% else %}text-danger{% endif %}">
-                                {{ format_currency(account.calculated_balance, account.currency) }}
-                            </span>
-                        </div>
-                    </div>
-                    {% endfor %}
+                <canvas id="allocationChart" height="220"></canvas>
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-list-ol"></i> Top holdings</div>
+            <div class="card-body">
+                <table class="table table-sm align-middle mb-0">
+                    <thead>
+                        <tr><th>Asset</th><th class="text-end">Value</th><th class="text-end">Weight</th><th class="text-end">Return</th></tr>
+                    </thead>
+                    <tbody>
+                        {% for holding in top_holdings %}
+                        <tr>
+                            <td>{{ holding.asset_name }}<br><small class="text-muted">{{ holding.asset_class }}</small></td>
+                            <td class="text-end">{{ format_currency(holding.current_value_base, base_currency) }}</td>
+                            <td class="text-end">{{ '%.0f' % holding.weight_pct }}%</td>
+                            <td class="text-end {{ balance_class(holding.total_return_abs_base) }}">{{ pct(holding.total_return_pct) }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-activity"></i> Value vs invested</div>
+            <div class="card-body">
+                {% if history_points | length > 1 %}
+                <canvas id="historyChart" height="220"></canvas>
                 {% else %}
-                    <div class="empty-state">
-                        <i class="bi bi-bank"></i>
-                        <p>No accounts yet</p>
-                        <a href="{{ url_for('add_account') }}" class="btn btn-primary btn-sm">Add Account</a>
-                    </div>
+                <div class="empty-state">
+                    <i class="bi bi-activity"></i>
+                    <p>Recorded once a day from today: the chart fills in as days go by.</p>
+                </div>
                 {% endif %}
             </div>
         </div>
     </div>
-
-    <!-- Spending by Category -->
-    <div class="col-lg-4 mb-4">
-        <div class="card h-100">
-            <div class="card-header">
-                <i class="bi bi-pie-chart"></i> Spending by Category
-            </div>
-            <div class="card-body">
-                {% if category_spending %}
-                    <canvas id="categoryChart" height="200"></canvas>
-                {% else %}
-                    <div class="empty-state">
-                        <i class="bi bi-pie-chart"></i>
-                        <p>No spending data this month</p>
-                    </div>
-                {% endif %}
-            </div>
-        </div>
+</div>
+{% else %}
+<div class="card mb-4">
+    <div class="card-body empty-state">
+        <i class="bi bi-graph-up"></i>
+        <p>No holdings yet.</p>
+        <a href="{{ url_for('add_investment_holding') }}" class="btn btn-primary btn-sm">Add Holding</a>
     </div>
+</div>
+{% endif %}
 
-    <!-- Recent Transactions -->
-    <div class="col-lg-4 mb-4">
-        <div class="card h-100">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="bi bi-receipt"></i> Recent Transactions</span>
-                <a href="{{ url_for('transactions') }}" class="btn btn-sm btn-outline-primary">View All</a>
+<!-- Cash accounts -->
+<div class="card mb-4">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="bi bi-bank"></i> Cash accounts</span>
+        <a href="{{ url_for('accounts') }}" class="btn btn-sm btn-outline-primary">Accounts</a>
+    </div>
+    <div class="card-body">
+        {% if accounts %}
+        <div class="row row-cols-1 row-cols-md-2 row-cols-xl-4 g-2">
+            {% for account in accounts %}
+            <div class="col d-flex justify-content-between border-bottom pb-1">
+                <span>{{ account.name }}</span>
+                <span class="{{ balance_class(account.calculated_balance) }}">{{ format_currency(account.calculated_balance, account.currency) }}</span>
             </div>
-            <div class="card-body" style="max-height: 400px; overflow-y: auto;">
-                {% if recent_transactions %}
-                    {% for trans in recent_transactions %}
-                    <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom">
-                        <div>
-                            <span class="category-icon">{{ trans.category_icon or '📁' }}</span>
-                            <strong>{{ trans.payee or trans.description or 'No description' }}</strong>
-                            <br>
-                            <small class="text-muted">{{ trans.date }} &middot; {{ trans.account_name }}</small>
-                        </div>
-                        <div class="text-end">
-                            {{ transaction_amount(trans, tag='span') }}
-                        </div>
-                    </div>
-                    {% endfor %}
-                {% else %}
-                    <div class="empty-state">
-                        <i class="bi bi-receipt"></i>
-                        <p>No transactions yet</p>
-                        <a href="{{ url_for('add_transaction') }}" class="btn btn-primary btn-sm">Add Transaction</a>
-                    </div>
-                {% endif %}
-            </div>
+            {% endfor %}
         </div>
+        {% else %}
+        <div class="empty-state">
+            <i class="bi bi-bank"></i>
+            <p>No accounts yet</p>
+            <a href="{{ url_for('add_account') }}" class="btn btn-primary btn-sm">Add Account</a>
+        </div>
+        {% endif %}
     </div>
 </div>
 {% endblock %}
 
 {% block extra_js %}
-{% if category_spending %}
 <script>
-const ctx = document.getElementById('categoryChart').getContext('2d');
-new Chart(ctx, {
+const baseCurrency = {{ base_currency | tojson }};
+const money = (value) => baseCurrency + ' ' + Math.round(value).toLocaleString();
+const cashFlow = {
+    months: {{ chart_data | map(attribute='month') | list | tojson }},
+    income: {{ chart_data | map(attribute='income') | list | tojson }},
+    expenses: {{ chart_data | map(attribute='expenses') | list | tojson }},
+    savings: {{ chart_data | map(attribute='savings') | list | tojson }},
+    current: {{ current_month | tojson }}
+};
+new Chart(document.getElementById('cashFlowChart'), {
+    data: {
+        labels: cashFlow.months.map((m) => m === cashFlow.current ? m + ' (so far)' : m),
+        datasets: [
+            {type: 'line', label: 'Saved', data: cashFlow.savings, borderColor: '#2c3e50',
+             backgroundColor: '#2c3e50', tension: 0.3, pointRadius: 3},
+            {type: 'bar', label: 'Income', data: cashFlow.income, backgroundColor: 'rgba(39, 174, 96, 0.7)'},
+            {type: 'bar', label: 'Spending', data: cashFlow.expenses, backgroundColor: 'rgba(231, 76, 60, 0.7)'}
+        ]
+    },
+    options: {
+        responsive: true,
+        interaction: {mode: 'index', intersect: false},
+        plugins: {
+            legend: {position: 'bottom'},
+            tooltip: {callbacks: {label: (ctx) => ctx.dataset.label + ': ' + money(ctx.parsed.y)}}
+        },
+        scales: {y: {ticks: {callback: money}}}
+    }
+});
+
+{% if investments.allocation_data %}
+new Chart(document.getElementById('allocationChart'), {
     type: 'doughnut',
     data: {
-        labels: [{% for cat in category_spending %}{{ ((cat.icon or '') ~ ' ' ~ cat.name)|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+        labels: {{ investments.allocation_data | map(attribute='asset_class') | list | tojson }},
         datasets: [{
-            data: {{ category_spending | map(attribute='total') | list | tojson }},
-            backgroundColor: [{% for cat in category_spending %}{{ cat.color|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+            data: {{ investments.allocation_data | map(attribute='total') | list | tojson }},
+            backgroundColor: {{ chart_palette | tojson }},
             borderWidth: 0
         }]
     },
     options: {
         responsive: true,
         plugins: {
-            legend: {
-                position: 'bottom',
-                labels: {
-                    boxWidth: 12,
-                    padding: 10
-                }
-            }
+            legend: {position: 'bottom', labels: {boxWidth: 12}},
+            tooltip: {callbacks: {label: (ctx) => {
+                const total = ctx.dataset.data.reduce((a, b) => a + b, 0);
+                return ctx.label + ': ' + money(ctx.parsed) + ' (' + (ctx.parsed / total * 100).toFixed(1) + '%)';
+            }}}
         }
     }
 });
-</script>
 {% endif %}
+
+{% if history_points | length > 1 %}
+new Chart(document.getElementById('historyChart'), {
+    type: 'line',
+    data: {
+        labels: {{ history_points | map(attribute='date') | list | tojson }},
+        datasets: [
+            {label: 'Value', data: {{ history_points | map(attribute='value') | list | tojson }},
+             borderColor: '#3498db', backgroundColor: 'rgba(52, 152, 219, 0.15)', fill: true, tension: 0.2, pointRadius: 0},
+            {label: 'Invested', data: {{ history_points | map(attribute='invested') | list | tojson }},
+             borderColor: '#7f8c8d', borderDash: [5, 4], tension: 0.2, pointRadius: 0}
+        ]
+    },
+    options: {
+        responsive: true,
+        interaction: {mode: 'index', intersect: false},
+        plugins: {legend: {position: 'bottom'},
+                  tooltip: {callbacks: {label: (ctx) => ctx.dataset.label + ': ' + money(ctx.parsed.y)}}},
+        scales: {y: {ticks: {callback: money}}}
+    }
+});
+{% endif %}
+</script>
 {% endblock %}

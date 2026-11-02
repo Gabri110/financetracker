@@ -57,6 +57,15 @@
             color: white;
         }
 
+        .sidebar .sidebar-heading {
+            color: #999;
+            font-size: 0.72rem;
+            font-weight: 600;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            padding: 0.9rem 1.75rem 0.2rem;
+        }
+
         .sidebar .nav-link i {
             margin-right: 10px;
             width: 20px;
@@ -102,6 +111,25 @@
             font-size: 1.8rem;
             font-weight: 700;
             margin: 0.5rem 0;
+        }
+
+        /* Six cards in a row: smaller figures that stay on one line. */
+        .stat-card .stat-value.stat-value-sm {
+            font-size: 1.35rem;
+            white-space: nowrap;
+        }
+
+        /* Phones show cards two to a row. */
+        @media (max-width: 575.98px) {
+            .stat-card {
+                padding: 1rem;
+            }
+
+            .stat-card .stat-value,
+            .stat-card .stat-value.stat-value-sm {
+                font-size: 1.2rem;
+                white-space: nowrap;
+            }
         }
 
         .stat-card .stat-label {
@@ -245,11 +273,28 @@
             <nav class="col-md-3 col-lg-2 d-md-block sidebar collapse">
                 <div class="position-sticky">
                     <ul class="nav flex-column">
+                        <li class="sidebar-heading">Analyse</li>
                         <li class="nav-item">
                             <a class="nav-link {% if request.endpoint == 'dashboard' %}active{% endif %}" href="{{ url_for('dashboard') }}">
-                                <i class="bi bi-speedometer2"></i> Dashboard
+                                <i class="bi bi-speedometer2"></i> Overview
                             </a>
                         </li>
+                        <li class="nav-item">
+                            <a class="nav-link {% if request.endpoint == 'reports' %}active{% endif %}" href="{{ url_for('reports') }}">
+                                <i class="bi bi-bar-chart"></i> Income &amp; Spending
+                            </a>
+                        </li>
+                        <li class="nav-item">
+                            <a class="nav-link {% if request.endpoint in ['investments', 'add_investment_account', 'edit_investment_account', 'add_investment_holding', 'edit_investment_holding', 'add_investment_operation'] %}active{% endif %}" href="{{ url_for('investments') }}">
+                                <i class="bi bi-graph-up-arrow"></i> Investments
+                            </a>
+                        </li>
+                        <li class="nav-item">
+                            <a class="nav-link {% if request.endpoint in ['budgets', 'add_budget', 'edit_budget'] %}active{% endif %}" href="{{ url_for('budgets') }}">
+                                <i class="bi bi-piggy-bank"></i> Budgets
+                            </a>
+                        </li>
+                        <li class="sidebar-heading">Data</li>
                         <li class="nav-item">
                             <a class="nav-link {% if request.endpoint in ['accounts', 'add_account', 'edit_account'] %}active{% endif %}" href="{{ url_for('accounts') }}">
                                 <i class="bi bi-bank"></i> Accounts
@@ -290,6 +335,7 @@
                                 <i class="bi bi-check2-square"></i> Clear
                             </a>
                         </li>
+                        <li class="sidebar-heading">Setup</li>
                         <li class="nav-item">
                             <a class="nav-link {% if request.endpoint in ['categories', 'add_category', 'edit_category'] %}active{% endif %}" href="{{ url_for('categories') }}">
                                 <i class="bi bi-tags"></i> Categories
@@ -298,21 +344,6 @@
                         <li class="nav-item">
                             <a class="nav-link {% if request.endpoint in ['category_rules', 'add_rule', 'edit_rule'] %}active{% endif %}" href="{{ url_for('category_rules') }}">
                                 <i class="bi bi-gear"></i> Rules
-                            </a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint in ['budgets', 'add_budget', 'edit_budget'] %}active{% endif %}" href="{{ url_for('budgets') }}">
-                                <i class="bi bi-piggy-bank"></i> Budgets
-                            </a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint == 'reports' %}active{% endif %}" href="{{ url_for('reports') }}">
-                                <i class="bi bi-bar-chart"></i> Reports
-                            </a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint in ['investments', 'add_investment_account', 'edit_investment_account', 'add_investment_holding', 'edit_investment_holding', 'add_investment_operation'] %}active{% endif %}" href="{{ url_for('investments') }}">
-                                <i class="bi bi-graph-up-arrow"></i> Investments
                             </a>
                         </li>
                         <li class="nav-item">

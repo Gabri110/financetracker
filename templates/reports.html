@@ -1,89 +1,138 @@
 {% extends "base.html" %}
 
-{% block title %}Reports - Personal Finance{% endblock %}
+{% block title %}Income &amp; Spending - Personal Finance{% endblock %}
+
+{% macro category_table(categories, empty_text) %}
+{% if categories %}
+<div class="table-responsive">
+    <table class="table table-sm align-middle mb-0">
+        <thead>
+            <tr><th>Category</th><th class="text-end">Total</th><th class="text-end">Per month</th><th class="text-end">Share</th></tr>
+        </thead>
+        <tbody>
+            {% for cat in categories %}
+            <tr>
+                <td><span class="d-inline-block rounded-circle me-1" style="width: 10px; height: 10px; background-color: {{ cat.color }};"></span>{{ cat.icon }} {{ cat.name }}</td>
+                <td class="text-end">{{ format_currency(cat.total, base_currency) }}</td>
+                <td class="text-end">{{ format_currency(cat.monthly_avg, base_currency) }}</td>
+                <td class="text-end text-muted">{{ '%.1f' % cat.share_pct }}%</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% else %}
+<div class="empty-state py-4"><p>{{ empty_text }}</p></div>
+{% endif %}
+{% endmacro %}
 
 {% block content %}
-<div class="page-header">
-    <h1><i class="bi bi-bar-chart"></i> Reports</h1>
+<div class="page-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <h1 class="mb-0"><i class="bi bi-bar-chart"></i> Income &amp; Spending</h1>
+    <ul class="nav nav-pills">
+        <li class="nav-item">
+            <a class="nav-link {% if period.key == '12m' %}active{% endif %}" href="{{ url_for('reports', period='12m') }}">Last 12 months</a>
+        </li>
+        {% for year in period.years %}
+        <li class="nav-item">
+            <a class="nav-link {% if period.key == year %}active{% endif %}" href="{{ url_for('reports', period=year) }}">{{ year }}</a>
+        </li>
+        {% endfor %}
+    </ul>
 </div>
 
-<div class="row">
-    <!-- Monthly Income vs Expenses -->
-    <div class="col-lg-8 mb-4">
-        <div class="card">
-            <div class="card-header">
-                <i class="bi bi-graph-up"></i> Monthly Income vs Expenses
-            </div>
-            <div class="card-body">
-                {% if monthly_data %}
-                <canvas id="monthlyChart" height="100"></canvas>
-                {% else %}
-                <div class="empty-state">
-                    <i class="bi bi-graph-up"></i>
-                    <p>No data available yet. Add some transactions to see your trends.</p>
-                </div>
-                {% endif %}
-            </div>
+<p class="text-muted">
+    {{ period.label }}:
+    {% if period.months %}{{ period.months[0] }} to {{ period.months[-1] }}, {{ summary.months }} month{{ 's' if summary.months != 1 }}{% endif %}.
+    Totals and averages count complete months only; the month in progress shows in the chart as "so far".
+    Transfers between accounts are neither income nor spending.
+</p>
+
+<div class="row g-3 mb-4">
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Income</div>
+            <div class="stat-value text-success">{{ format_currency(summary.income, base_currency) }}</div>
+            <small class="text-muted">{{ format_currency(summary.avg_income, base_currency) }} / month</small>
         </div>
     </div>
-
-    <!-- Spending by Category -->
-    <div class="col-lg-4 mb-4">
-        <div class="card">
-            <div class="card-header d-flex justify-content-between align-items-center">
-                <span><i class="bi bi-pie-chart"></i> Spending by Category</span>
-                <select class="form-select form-select-sm" style="width: auto;" onchange="window.location.href='{{ url_for('reports') }}?month=' + this.value">
-                    {% for m in available_months %}
-                    <option value="{{ m.month }}" {% if m.month == selected_month %}selected{% endif %}>{{ m.month }}</option>
-                    {% endfor %}
-                    {% if not available_months %}
-                    <option value="{{ selected_month }}" selected>{{ selected_month }}</option>
-                    {% endif %}
-                </select>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Spending</div>
+            <div class="stat-value text-danger">{{ format_currency(summary.expenses, base_currency) }}</div>
+            <small class="text-muted">{{ format_currency(summary.avg_expenses, base_currency) }} / month</small>
+        </div>
+    </div>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Saved</div>
+            <div class="stat-value {{ balance_class(summary.savings) }}">{{ format_currency(summary.savings, base_currency) }}</div>
+            <small class="text-muted">{{ format_currency(summary.avg_savings, base_currency) }} / month</small>
+        </div>
+    </div>
+    <div class="col-6 col-xl-3">
+        <div class="card stat-card h-100">
+            <div class="stat-label">Savings rate</div>
+            <div class="stat-value {{ balance_class(summary.savings_rate or 0) }}">
+                {% if summary.savings_rate is none %}n/a{% else %}{{ '%.1f' % summary.savings_rate }}%{% endif %}
             </div>
-            <div class="card-body">
-                {% if category_data %}
-                <canvas id="categoryChart" height="200"></canvas>
-                <hr>
-                <div class="category-breakdown">
-                    {% for cat in category_data %}
-                    <div class="d-flex justify-content-between align-items-center mb-2">
-                        <div>
-                            <span class="badge" style="background-color: {{ cat.color }}; width: 12px; height: 12px; display: inline-block; border-radius: 50%;"></span>
-                            {{ cat.name }}
-                        </div>
-                        <strong>{{ format_currency(cat.total, base_currency) }}</strong>
-                    </div>
-                    {% endfor %}
-                </div>
-                {% else %}
-                <div class="empty-state">
-                    <i class="bi bi-pie-chart"></i>
-                    <p>No spending data this month.</p>
-                </div>
-                {% endif %}
-            </div>
+            <small class="text-muted">of income kept</small>
         </div>
     </div>
 </div>
 
-<div class="row">
-    <!-- Top Payees -->
-    <div class="col-lg-6 mb-4">
-        <div class="card">
-            <div class="card-header">
-                <i class="bi bi-shop"></i> Top Payees (All Time)
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-bar-chart"></i> By month</div>
+    <div class="card-body">
+        {% if chart_data %}
+        <canvas id="monthlyChart" height="90"></canvas>
+        {% else %}
+        <div class="empty-state py-4"><p>No income or spending yet.</p></div>
+        {% endif %}
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-lg-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-pie-chart"></i> Spending by category</div>
+            <div class="card-body">
+                {% if expense_categories %}
+                <canvas id="categoryChart" height="260"></canvas>
+                {% else %}
+                <div class="empty-state py-4"><p>No spending in this period.</p></div>
+                {% endif %}
             </div>
+        </div>
+    </div>
+    <div class="col-lg-8">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-list-ul"></i> Spending categories</div>
+            <div class="card-body">
+                {{ category_table(expense_categories, 'No spending in this period.') }}
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-lg-6">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-arrow-down-circle"></i> Where income comes from</div>
+            <div class="card-body">
+                {{ category_table(income_categories, 'No income in this period.') }}
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-6">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-shop"></i> Top payees</div>
             <div class="card-body">
                 {% if top_payees %}
                 <div class="table-responsive">
-                    <table class="table table-sm">
+                    <table class="table table-sm mb-0">
                         <thead>
-                            <tr>
-                                <th>Payee</th>
-                                <th class="text-end">Transactions</th>
-                                <th class="text-end">Total Spent</th>
-                            </tr>
+                            <tr><th>Payee</th><th class="text-end">Transactions</th><th class="text-end">Total</th></tr>
                         </thead>
                         <tbody>
                             {% for payee in top_payees %}
@@ -97,151 +146,107 @@
                     </table>
                 </div>
                 {% else %}
-                <div class="empty-state">
-                    <i class="bi bi-shop"></i>
-                    <p>No payee data available.</p>
-                </div>
-                {% endif %}
-            </div>
-        </div>
-    </div>
-
-    <!-- Summary Stats -->
-    <div class="col-lg-6 mb-4">
-        <div class="card">
-            <div class="card-header">
-                <i class="bi bi-calculator"></i> Summary Statistics
-            </div>
-            <div class="card-body">
-                {% if monthly_data %}
-                {% set total_income = monthly_data | sum(attribute='income') %}
-                {% set total_expenses = monthly_data | sum(attribute='expenses') %}
-                {% set net_savings = total_income - total_expenses %}
-                {% set avg_monthly_income = total_income / (monthly_data | length) if monthly_data else 0 %}
-                {% set avg_monthly_expenses = total_expenses / (monthly_data | length) if monthly_data else 0 %}
-
-                <div class="row text-center">
-                    <div class="col-6 mb-4">
-                        <div class="text-muted small">Total Income ({{ monthly_data | length }} months)</div>
-                        <div class="fs-4 text-success">{{ format_currency(total_income, base_currency) }}</div>
-                    </div>
-                    <div class="col-6 mb-4">
-                        <div class="text-muted small">Total Expenses ({{ monthly_data | length }} months)</div>
-                        <div class="fs-4 text-danger">{{ format_currency(total_expenses, base_currency) }}</div>
-                    </div>
-                    <div class="col-6 mb-4">
-                        <div class="text-muted small">Avg Monthly Income</div>
-                        <div class="fs-4 text-success">{{ format_currency(avg_monthly_income, base_currency) }}</div>
-                    </div>
-                    <div class="col-6 mb-4">
-                        <div class="text-muted small">Avg Monthly Expenses</div>
-                        <div class="fs-4 text-danger">{{ format_currency(avg_monthly_expenses, base_currency) }}</div>
-                    </div>
-                    <div class="col-12">
-                        <hr>
-                        <div class="text-muted small">Net Savings</div>
-                        <div class="fs-3 {% if net_savings >= 0 %}text-success{% else %}text-danger{% endif %}">
-                            {{ format_currency(net_savings, base_currency) }}
-                        </div>
-                        <div class="text-muted small">Converted to {{ base_currency }}</div>
-                        {% if total_income > 0 %}
-                        <div class="text-muted small">
-                            Savings Rate: {{ "{:.1f}".format((net_savings / total_income) * 100) }}%
-                        </div>
-                        {% endif %}
-                    </div>
-                </div>
-                {% else %}
-                <div class="empty-state">
-                    <i class="bi bi-calculator"></i>
-                    <p>Add transactions to see summary statistics.</p>
-                </div>
+                <div class="empty-state py-4"><p>No payees in this period.</p></div>
                 {% endif %}
             </div>
         </div>
     </div>
 </div>
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-calendar3"></i> By year <small class="text-muted fw-normal">&middot; averages over each year's complete months</small></div>
+    <div class="card-body">
+        {% if yearly %}
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th>Year</th>
+                        <th class="text-end">Income</th>
+                        <th class="text-end">Spending</th>
+                        <th class="text-end">Saved</th>
+                        <th class="text-end">Savings rate</th>
+                        <th class="text-end">Income / month</th>
+                        <th class="text-end">Spending / month</th>
+                        <th class="text-end">Saved / month</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for year in yearly %}
+                    <tr>
+                        <td>
+                            <a href="{{ url_for('reports', period=year.year) }}">{{ year.year }}</a>
+                            {% if year.partial %}<small class="text-muted">({{ year.months }} mo)</small>{% endif %}
+                        </td>
+                        <td class="text-end text-success">{{ format_currency(year.income, base_currency) }}</td>
+                        <td class="text-end text-danger">{{ format_currency(year.expenses, base_currency) }}</td>
+                        <td class="text-end {{ balance_class(year.savings) }}">{{ format_currency(year.savings, base_currency) }}</td>
+                        <td class="text-end">{% if year.savings_rate is none %}n/a{% else %}{{ '%.1f' % year.savings_rate }}%{% endif %}</td>
+                        <td class="text-end">{{ format_currency(year.avg_income, base_currency) }}</td>
+                        <td class="text-end">{{ format_currency(year.avg_expenses, base_currency) }}</td>
+                        <td class="text-end {{ balance_class(year.avg_savings) }}">{{ format_currency(year.avg_savings, base_currency) }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="empty-state py-4"><p>No income or spending yet.</p></div>
+        {% endif %}
+    </div>
+</div>
 {% endblock %}
 
 {% block extra_js %}
-{% if monthly_data %}
 <script>
-// Monthly Income vs Expenses Chart
-const monthlyCtx = document.getElementById('monthlyChart').getContext('2d');
-new Chart(monthlyCtx, {
-    type: 'bar',
+const baseCurrency = {{ base_currency | tojson }};
+const money = (value) => baseCurrency + ' ' + Math.round(value).toLocaleString();
+
+{% if chart_data %}
+const currentMonth = {{ current_month | tojson }};
+new Chart(document.getElementById('monthlyChart'), {
     data: {
-        labels: [{% for row in monthly_data %}{{ row.month|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
-        datasets: [{
-            label: 'Income',
-            data: {{ monthly_data | map(attribute='income') | list | tojson }},
-            backgroundColor: 'rgba(39, 174, 96, 0.7)',
-            borderColor: 'rgba(39, 174, 96, 1)',
-            borderWidth: 1
-        }, {
-            label: 'Expenses',
-            data: {{ monthly_data | map(attribute='expenses') | list | tojson }},
-            backgroundColor: 'rgba(231, 76, 60, 0.7)',
-            borderColor: 'rgba(231, 76, 60, 1)',
-            borderWidth: 1
-        }]
+        labels: {{ chart_data | map(attribute='month') | list | tojson }}.map((m) => m === currentMonth ? m + ' (so far)' : m),
+        datasets: [
+            {type: 'line', label: 'Saved', data: {{ chart_data | map(attribute='savings') | list | tojson }},
+             borderColor: '#2c3e50', backgroundColor: '#2c3e50', tension: 0.3, pointRadius: 3},
+            {type: 'bar', label: 'Income', data: {{ chart_data | map(attribute='income') | list | tojson }},
+             backgroundColor: 'rgba(39, 174, 96, 0.7)'},
+            {type: 'bar', label: 'Spending', data: {{ chart_data | map(attribute='expenses') | list | tojson }},
+             backgroundColor: 'rgba(231, 76, 60, 0.7)'}
+        ]
     },
     options: {
         responsive: true,
-        scales: {
-            y: {
-                beginAtZero: true,
-                ticks: {
-                    callback: function(value) {
-                        return {{ base_currency | tojson }} + ' ' + value.toLocaleString();
-                    }
-                }
-            }
-        },
+        interaction: {mode: 'index', intersect: false},
         plugins: {
-            tooltip: {
-                callbacks: {
-                    label: function(context) {
-                        return context.dataset.label + ': ' + {{ base_currency | tojson }} + ' ' + context.raw.toLocaleString();
-                    }
-                }
-            }
-        }
+            legend: {position: 'bottom'},
+            tooltip: {callbacks: {label: (ctx) => ctx.dataset.label + ': ' + money(ctx.parsed.y)}}
+        },
+        scales: {y: {ticks: {callback: money}}}
     }
 });
-</script>
 {% endif %}
 
-{% if category_data %}
-<script>
-// Category Spending Chart
-const categoryCtx = document.getElementById('categoryChart').getContext('2d');
-new Chart(categoryCtx, {
+{% if expense_categories %}
+new Chart(document.getElementById('categoryChart'), {
     type: 'doughnut',
     data: {
-        labels: [{% for cat in category_data %}{{ cat.name|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+        labels: {{ expense_categories | map(attribute='name') | list | tojson }},
         datasets: [{
-            data: {{ category_data | map(attribute='total') | list | tojson }},
-            backgroundColor: [{% for cat in category_data %}{{ cat.color|tojson }}{% if not loop.last %}, {% endif %}{% endfor %}],
+            data: {{ expense_categories | map(attribute='total') | list | tojson }},
+            backgroundColor: {{ expense_categories | map(attribute='color') | list | tojson }},
             borderWidth: 0
         }]
     },
     options: {
         responsive: true,
         plugins: {
-            legend: {
-                display: false
-            },
-            tooltip: {
-                callbacks: {
-                    label: function(context) {
-                        return context.label + ': ' + {{ base_currency | tojson }} + ' ' + context.raw.toLocaleString();
-                    }
-                }
-            }
+            legend: {display: false},
+            tooltip: {callbacks: {label: (ctx) => ctx.label + ': ' + money(ctx.parsed)}}
         }
     }
 });
-</script>
 {% endif %}
+</script>
 {% endblock %}
