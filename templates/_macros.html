@@ -16,8 +16,8 @@
 {# A transaction's effect on its account, signed: income +, expense -, transfers
    by their own sign (+ in, - out). Transfers are neither colour. #}
 {% macro transaction_amount(trans, income_class='transaction-income', expense_class='transaction-expense', tag='strong') %}
-{% set value = signed_amount(trans) %}
-<{{ tag }} class="{% if trans.transaction_type == 'transfer' %}text-secondary{% elif value >= 0 %}{{ income_class }}{% else %}{{ expense_class }}{% endif %}">
-    {{ '+' if value >= 0 else '-' }}{{ format_currency(value | abs, trans.account_currency) }}
+{% set value = signed_amount(trans) | round(2) %}
+<{{ tag }} class="{% if trans.transaction_type == 'transfer' %}text-secondary{% elif value > 0 %}{{ income_class }}{% elif value < 0 %}{{ expense_class }}{% endif %}">
+    {{ '+' if value > 0 else '-' if value < 0 }}{{ format_currency(value | abs, trans.account_currency) }}
 </{{ tag }}>
 {% endmacro %}

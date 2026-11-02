@@ -328,3 +328,15 @@ def test_investment_portfolios_only_show_on_investments(client, db, user_id):
         page = client.get(path).get_data(as_text=True)
         assert 'Cash In USD' in page and 'Broker Portfolio' not in page, path
     assert 'Broker Portfolio' in client.get('/investments').get_data(as_text=True)
+
+
+def test_zero_balance_has_no_sign_or_colour(client, db, user_id):
+    assert ft.format_currency(-0.001, 'EUR') == '€0.00'
+    assert [ft.balance_class(v) for v in (12, -0.004, 0, -3)] == ['text-success', '', '', 'text-danger']
+
+    account_id = make_account(db, user_id, name='Empty')
+    add(client, account_id=account_id, transaction_type='income', amount='10.10')
+    add(client, account_id=account_id, transaction_type='expense', amount='10.10')
+    page = client.get('/accounts').get_data(as_text=True)
+    assert 'fs-3 fw-bold ">\n                        EUR 0.00' in page
+    assert '-0.00' not in page

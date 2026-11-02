@@ -115,3 +115,15 @@ def test_category_dropdowns_render_groups(client, db, user_id):
     page = client.get('/rules/add').get_data(as_text=True)
     assert '<optgroup label="Income">' in page and '<optgroup label="Transfers">' in page
     assert 'Groceries' in page
+
+
+def test_transactions_can_be_filtered_to_uncategorized(client, db, user_id):
+    account_id = make_account(db, user_id)
+    category = db.execute('SELECT id FROM categories WHERE user_id = ? LIMIT 1', (user_id,)).fetchone()['id']
+    for payee, cat in (('NoCategoryShop', None), ('CategorizedShop', category)):
+        db.execute(
+            "INSERT INTO transactions (user_id, account_id, category_id, transaction_type, amount, payee, date) "
+            "VALUES (?, ?, ?, 'expense', 5, ?, '2026-03-02')", (user_id, account_id, cat, payee))
+    db.commit()
+    html = client.get('/transactions?category_id=none').get_data(as_text=True)
+    assert 'NoCategoryShop' in html and 'CategorizedShop' not in html

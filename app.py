@@ -14,6 +14,7 @@ import shutil
 import zipfile
 import importlib
 import pathlib
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -740,6 +741,12 @@ def migrate_hide_archived_accounts(db):
         db.execute('UPDATE accounts SET hidden_from_dashboard = 1 WHERE lower(name) = lower(?)', (name,))
 
 
+def migrate_rule_amount_limits(db):
+    """Category rules can be limited to an amount range (absolute value, account currency)."""
+    add_column_if_missing(db, 'category_rules', 'min_amount', 'REAL')
+    add_column_if_missing(db, 'category_rules', 'max_amount', 'REAL')
+
+
 MIGRATIONS = [
     migrate_add_late_columns,
     migrate_add_indexes,
@@ -751,6 +758,7 @@ MIGRATIONS = [
     migrate_clear_none_text,
     migrate_link_cash_holdings,
     migrate_hide_archived_accounts,
+    migrate_rule_amount_limits,
 ]
 
 
@@ -1533,6 +1541,7 @@ def fetch_transactions_export_rows(db, user_id, filters=None):
 
     account_id = filters.get('account_id')
     category_id = filters.get('category_id')
+    uncategorized = category_id == 'none'
     trans_type = filters.get('type')
     start_date = filters.get('start_date')
     end_date = filters.get('end_date')
@@ -1541,7 +1550,9 @@ def fetch_transactions_export_rows(db, user_id, filters=None):
     if account_id:
         query += ' AND t.account_id = ?'
         params.append(account_id)
-    if category_id:
+    if uncategorized:
+        query += ' AND t.category_id IS NULL'
+    elif category_id:
         query += ' AND t.category_id = ?'
         params.append(category_id)
     if trans_type:
@@ -2049,13 +2060,27 @@ def load_category_rules(db, user_id):
     ''', (user_id,)).fetchall()
 
 
-def auto_categorize_transaction(user_id, description, payee, rules=None):
+def rule_amount_matches(rule, amount):
+    """A rule's optional amount range (min inclusive, max exclusive, on the absolute
+    amount). Without a known amount, only rules without a range match."""
+    low, high = rule['min_amount'], rule['max_amount']
+    if low is None and high is None:
+        return True
+    if amount is None:
+        return False
+    size = abs(float(amount))
+    return (low is None or size >= low) and (high is None or size < high)
+
+
+def auto_categorize_transaction(user_id, description, payee, rules=None, amount=None):
     """Try to match a transaction to a category based on rules. Pass `rules`
     (from load_category_rules) when categorizing many rows at once."""
     if rules is None:
         rules = load_category_rules(get_db(), user_id)
 
     for rule in rules:
+        if not rule_amount_matches(rule, amount):
+            continue
         # match_field 'payee' = payee only; anything else = description and payee.
         if rule['match_field'] == 'payee':
             text_to_match = payee or ''
@@ -2074,14 +2099,33 @@ def auto_categorize_transaction(user_id, description, payee, rules=None):
     return None
 
 
-def match_import_category(user_id, rules, categories, description, payee, category_text):
+# The bank's own category labels (Revolut's) -> the category of the same name here.
+BANK_CATEGORY_NAMES = {
+    'groceries': 'Alimentación',
+    'restaurants': 'Restaurantes',
+    'shopping': 'Compras',
+    'entertainment': 'Entretenimiento',
+    'travel': 'Viajes',
+    'health': 'Salud',
+    'utilities': 'Facturas',
+    'transport': 'Transporte',
+}
+
+
+def match_import_category(user_id, rules, categories, description, payee, category_text, amount=None):
     """(category id, matched by a user rule) for an imported row: a user rule first,
     else a loose name match against the category text the bank export provides."""
-    category_id = auto_categorize_transaction(user_id, description, payee or category_text, rules=rules)
+    category_id = auto_categorize_transaction(
+        user_id, description, payee or category_text, rules=rules, amount=amount
+    )
     if category_id:
         return category_id, True
     if category_text:
         text = category_text.lower()
+        mapped = BANK_CATEGORY_NAMES.get(text)
+        for cat in categories:
+            if mapped and cat['name'].lower() == mapped.lower():
+                return cat['id'], False
         for cat in categories:
             if cat['name'].lower() in text or text in cat['name'].lower():
                 return cat['id'], False
@@ -2217,6 +2261,13 @@ CASH_FLOW_ROW_SQL = '''t.transaction_type IN ('income', 'expense')
     AND NOT EXISTS (SELECT 1 FROM categories tc
                     WHERE tc.id = t.category_id AND tc.category_type = 'transfer')'''
 
+# A row counts on its category's side (needs `categories c` joined on the row's category):
+# a refund booked as income under an expense category lowers that category's spending
+# instead of counting as income, and an expense under an income category lowers that
+# income. Rows without a category go by their own type.
+CASH_FLOW_SIDE_SQL = 'COALESCE(c.category_type, t.transaction_type)'
+CASH_FLOW_NET_AMOUNT_SQL = f'CASE WHEN t.transaction_type = {CASH_FLOW_SIDE_SQL} THEN t.amount ELSE -t.amount END'
+
 
 def first_cash_flow_month(db, user_id):
     """Month of the first income or expense, or None."""
@@ -2229,19 +2280,22 @@ def first_cash_flow_month(db, user_id):
 
 def monthly_cash_flow(db, user_id, base_currency, months):
     """[{month, income, expenses, savings}] in base currency for consecutive months
-    (oldest first), empty months as zeros. Transfers are neither income nor spending."""
+    (oldest first), empty months as zeros. Transfers are neither income nor spending, and
+    refunds net against their category (CASH_FLOW_SIDE_SQL), which leaves savings as is."""
     totals = {month: {'month': month, 'income': 0.0, 'expenses': 0.0} for month in months}
     if months:
         rows = db.execute(f'''
-            SELECT strftime('%Y-%m', t.date) AS month, t.transaction_type, t.amount, a.currency AS account_currency
+            SELECT strftime('%Y-%m', t.date) AS month, {CASH_FLOW_SIDE_SQL} AS side,
+                   {CASH_FLOW_NET_AMOUNT_SQL} AS amount, a.currency AS account_currency
             FROM transactions t
+            LEFT JOIN categories c ON t.category_id = c.id AND c.user_id = t.user_id
             JOIN accounts a ON t.account_id = a.id
             WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL} AND t.date >= ? AND t.date < ?
         ''', (user_id, *month_date_range(months))).fetchall()
         for row in rows:
             entry = totals[row['month']]
             converted = convert_amount(db, row['amount'], row['account_currency'], base_currency)
-            entry['income' if row['transaction_type'] == 'income' else 'expenses'] += converted
+            entry['income' if row['side'] == 'income' else 'expenses'] += converted
     for entry in totals.values():
         entry['savings'] = entry['income'] - entry['expenses']
     return list(totals.values())
@@ -2316,15 +2370,17 @@ def yearly_cash_flow(db, user_id, base_currency, current_month):
 def category_totals(db, user_id, base_currency, months, transaction_type='expense'):
     """Income or expense per category over consecutive months, largest first:
     {name, icon, color, total, monthly_avg, share_pct}. Rows without a category are
-    one 'Uncategorized' entry, so the totals add up to the period's."""
+    one 'Uncategorized' entry, so the totals add up to the period's. Totals are net of
+    refunds, so a category refunded more than it spent is negative, and one refunded
+    in full is left out."""
     if not months:
         return []
     rows = db.execute(f'''
-        SELECT c.id, c.name, c.icon, c.color, t.amount, a.currency AS account_currency
+        SELECT c.id, c.name, c.icon, c.color, {CASH_FLOW_NET_AMOUNT_SQL} AS amount, a.currency AS account_currency
         FROM transactions t
         LEFT JOIN categories c ON t.category_id = c.id AND c.user_id = t.user_id
         JOIN accounts a ON t.account_id = a.id
-        WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL} AND t.transaction_type = ? AND t.date >= ? AND t.date < ?
+        WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL} AND {CASH_FLOW_SIDE_SQL} = ? AND t.date >= ? AND t.date < ?
     ''', (user_id, transaction_type, *month_date_range(months))).fetchall()
 
     totals = {}
@@ -2334,6 +2390,7 @@ def category_totals(db, user_id, base_currency, months, transaction_type='expens
             'color': row['color'] or '#adb5bd', 'total': 0.0,
         })
         entry['total'] += convert_amount(db, row['amount'], row['account_currency'], base_currency)
+    totals = {key: entry for key, entry in totals.items() if abs(entry['total']) >= 0.005}
     grand_total = sum(entry['total'] for entry in totals.values())
     for entry in totals.values():
         entry['monthly_avg'] = entry['total'] / len(months)
@@ -4325,7 +4382,8 @@ def transactions():
 
     # Get filter parameters
     account_id = request.args.get('account_id', type=int)
-    category_id = request.args.get('category_id', type=int)
+    uncategorized = request.args.get('category_id') == 'none'
+    category_id = None if uncategorized else request.args.get('category_id', type=int)
     trans_type = request.args.get('type')
     start_date = request.args.get('start_date')
     end_date = request.args.get('end_date')
@@ -4344,7 +4402,9 @@ def transactions():
     if account_id:
         query += ' AND t.account_id = ?'
         params.append(account_id)
-    if category_id:
+    if uncategorized:
+        query += ' AND t.category_id IS NULL'
+    elif category_id:
         query += ' AND t.category_id = ?'
         params.append(category_id)
     if trans_type:
@@ -4382,7 +4442,7 @@ def transactions():
                          total_count=total_count,
                          filters={
                              'account_id': account_id,
-                             'category_id': category_id,
+                             'category_id': 'none' if uncategorized else category_id,
                              'type': trans_type,
                              'start_date': start_date,
                              'end_date': end_date,
@@ -5970,6 +6030,78 @@ def legacy_match(row):
     return (row['legacy_id'], row['account_id']) if row.get('legacy_same_account') else row['legacy_id']
 
 
+OWN_TRANSFER_WINDOW_DAYS = 3
+# Banking boilerplate that says nothing about who is on the other side.
+TRANSFER_TEXT_STOPWORDS = {
+    'transfer', 'transfers', 'incoming', 'outgoing', 'payment', 'bizum', 'fertig', 'gesendet',
+    'transferencia', 'recibida', 'recibido', 'emitida', 'emitido', 'traspaso', 'enviada', 'desde', 'para',
+}
+
+
+def transfer_name_words(transaction):
+    """Words of a row's description and payee that can name a person (lowercase,
+    accents folded, 4+ letters, minus banking boilerplate)."""
+    text = unicodedata.normalize('NFKD', f"{transaction['description'] or ''} {transaction['payee'] or ''}")
+    text = ''.join(ch for ch in text if not unicodedata.combining(ch)).lower()
+    return set(re.findall(r'[a-z]{4,}', text)) - TRANSFER_TEXT_STOPWORDS
+
+
+def pair_own_transfers(db, user_id, transaction_ids, internal_transfer_id=None):
+    """Book an income/expense that is the other leg of an unlinked transfer in another
+    account as a transfer, and link the two legs. Banks disagree on these: Trade
+    Republic books money from Revolut as income, Revolut books money sent to Trade
+    Republic as an expense. A pair needs the same currency, the opposite signed amount,
+    dates at most OWN_TRANSFER_WINDOW_DAYS apart and two name words in common on both
+    legs (between your own accounts both name you), and must be the only match for
+    either leg. One of the two must be in `transaction_ids` (the rows just inserted),
+    so a re-import never undoes a pair you split by hand. Returns the pairs linked."""
+    transaction_ids = set(transaction_ids)
+    if not transaction_ids:
+        return 0
+    candidates = db.execute(
+        '''SELECT a.id AS a_id, a.transaction_type AS a_type, a.amount AS a_amount,
+                  a.description AS a_description, a.payee AS a_payee,
+                  b.id AS b_id, b.description AS b_description, b.payee AS b_payee
+           FROM transactions a
+           JOIN accounts aa ON aa.id = a.account_id
+           JOIN transactions b ON b.user_id = a.user_id AND b.account_id != a.account_id
+                AND b.transaction_type = 'transfer' AND b.transfer_peer_id IS NULL
+                AND round(b.amount, 2) = round(CASE a.transaction_type WHEN 'income' THEN -a.amount ELSE a.amount END, 2)
+                AND abs(julianday(b.date) - julianday(a.date)) <= ?
+           JOIN accounts ab ON ab.id = b.account_id AND ab.currency = aa.currency
+           WHERE a.user_id = ? AND a.transaction_type IN ('income', 'expense') AND a.transfer_peer_id IS NULL''',
+        (OWN_TRANSFER_WINDOW_DAYS, user_id),
+    ).fetchall()
+    matches = [
+        row for row in candidates
+        if len(transfer_name_words({'description': row['a_description'], 'payee': row['a_payee']})
+               & transfer_name_words({'description': row['b_description'], 'payee': row['b_payee']})) >= 2
+    ]
+    a_counts = defaultdict(int)
+    b_counts = defaultdict(int)
+    for row in matches:
+        a_counts[row['a_id']] += 1
+        b_counts[row['b_id']] += 1
+
+    paired = 0
+    for row in matches:
+        if a_counts[row['a_id']] != 1 or b_counts[row['b_id']] != 1:
+            continue
+        if row['a_id'] not in transaction_ids and row['b_id'] not in transaction_ids:
+            continue
+        signed_amount = row['a_amount'] if row['a_type'] == 'income' else -row['a_amount']
+        db.execute(
+            '''UPDATE transactions SET transaction_type = 'transfer', amount = ?,
+                      category_id = COALESCE(?, category_id), transfer_peer_id = ?
+               WHERE id = ? AND user_id = ?''',
+            (signed_amount, internal_transfer_id, row['b_id'], row['a_id'], user_id),
+        )
+        db.execute('UPDATE transactions SET transfer_peer_id = ? WHERE id = ? AND user_id = ?',
+                   (row['a_id'], row['b_id'], user_id))
+        paired += 1
+    return paired
+
+
 def upsert_bank_transactions(db, user_id, prepared_rows):
     """Insert/update normalized bank rows. Matches by id_transaction (user-wide,
     so remapping a currency to another account moves rows instead of duplicating
@@ -5980,16 +6112,21 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
         (user_id,),
     ).fetchall()
     categories_by_id = {cat['id']: cat for cat in categories}
+    internal_transfer_id = next(
+        (cat['id'] for cat in categories
+         if cat['category_type'] == 'transfer' and cat['name'].lower() == 'transferencia interna'), None)
     rules = load_category_rules(db, user_id)
 
     counts = {'inserted': 0, 'updated': 0, 'migrated': 0}
     errors = []
+    inserted_ids = []
 
     for row in prepared_rows:
         try:
             category_text = row['category_text']
             matched_category_id, by_rule = match_import_category(
-                user_id, rules, categories, row['description'], row['payee'], category_text
+                user_id, rules, categories, row['description'], row['payee'], category_text,
+                amount=row['amount'],
             )
 
             transaction_type = row['transaction_type']
@@ -6003,6 +6140,9 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
                 or (not by_rule and is_transfer_like_category(category_text))
             ):
                 transaction_type = 'transfer'
+            # Every transfer is an internal transfer, whatever the bank calls it.
+            if transaction_type == 'transfer' and not matched_category_id:
+                matched_category_id = internal_transfer_id
 
             outcome = upsert_transaction_by_external_id(
                 db, user_id,
@@ -6021,9 +6161,16 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
                 [row['id_transaction'], legacy_match(row)],
             )
             counts[outcome] += 1
+            if outcome == 'inserted':
+                inserted_ids.append(db.execute(
+                    'SELECT id FROM transactions WHERE user_id = ? AND id_transaction = ? ORDER BY id DESC LIMIT 1',
+                    (user_id, row['id_transaction']),
+                ).fetchone()['id'])
         except Exception as exc:
             errors.append(f"{row.get('id_transaction', '?')}: {exc}")
 
+    # A transfer between own accounts that one bank books as income or expense.
+    pair_own_transfers(db, user_id, inserted_ids, internal_transfer_id)
     return counts['inserted'], counts['updated'], counts['migrated'], errors
 
 
@@ -7605,7 +7752,7 @@ def import_csv():
                 trans_type = 'income' if amount >= 0 else 'expense'
 
             found_category_id, by_rule = match_import_category(
-                current_user.id, rules, categories, description, payee, category_csv
+                current_user.id, rules, categories, description, payee, category_csv, amount=amount
             )
             matched_category_id = found_category_id or default_category_id
             matched_category = categories_by_id.get(matched_category_id)
@@ -7683,7 +7830,8 @@ def export_transactions():
     db = get_db()
     filters = {
         'account_id': request.args.get('account_id', type=int),
-        'category_id': request.args.get('category_id', type=int),
+        'category_id': ('none' if request.args.get('category_id') == 'none'
+                        else request.args.get('category_id', type=int)),
         'type': request.args.get('type'),
         'start_date': request.args.get('start_date'),
         'end_date': request.args.get('end_date'),
@@ -8167,9 +8315,16 @@ def parse_rule_form(db):
             re.compile(pattern)
         except re.error as exc:
             return None, f'Invalid regular expression: {exc}'
+    limits = {}
+    for field in ('min_amount', 'max_amount'):
+        text = (request.form.get(field) or '').strip().replace(',', '.')
+        try:
+            limits[field] = abs(float(text)) if text else None
+        except ValueError:
+            return None, 'Amount limits must be numbers.'
     return {
         'pattern': pattern, 'category_id': category_id, 'match_field': match_field,
-        'is_regex': is_regex, 'priority': priority,
+        'is_regex': is_regex, 'priority': priority, **limits,
     }, None
 
 
@@ -8184,10 +8339,11 @@ def add_rule():
             flash(error, 'danger')
         else:
             db.execute(
-                '''INSERT INTO category_rules (user_id, category_id, pattern, match_field, is_regex, priority)
-                   VALUES (?, ?, ?, ?, ?, ?)''',
+                '''INSERT INTO category_rules
+                   (user_id, category_id, pattern, match_field, is_regex, priority, min_amount, max_amount)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
                 (current_user.id, fields['category_id'], fields['pattern'], fields['match_field'],
-                 fields['is_regex'], fields['priority'])
+                 fields['is_regex'], fields['priority'], fields['min_amount'], fields['max_amount'])
             )
             db.commit()
             flash('Rule created successfully!', 'success')
@@ -8215,10 +8371,11 @@ def edit_rule(rule_id):
             flash(error, 'danger')
         else:
             db.execute(
-                '''UPDATE category_rules SET pattern = ?, category_id = ?, match_field = ?, is_regex = ?, priority = ?
+                '''UPDATE category_rules SET pattern = ?, category_id = ?, match_field = ?, is_regex = ?,
+                          priority = ?, min_amount = ?, max_amount = ?
                    WHERE id = ? AND user_id = ?''',
                 (fields['pattern'], fields['category_id'], fields['match_field'], fields['is_regex'],
-                 fields['priority'], rule_id, current_user.id)
+                 fields['priority'], fields['min_amount'], fields['max_amount'], rule_id, current_user.id)
             )
             db.commit()
             flash('Rule updated successfully!', 'success')
@@ -8324,7 +8481,7 @@ def api_auto_categorize_all():
 
     # Get all uncategorized transactions
     transactions = db.execute('''
-        SELECT id, description, payee FROM transactions
+        SELECT id, description, payee, amount FROM transactions
         WHERE user_id = ? AND category_id IS NULL
     ''', (current_user.id,)).fetchall()
 
@@ -8332,7 +8489,8 @@ def api_auto_categorize_all():
     categorized_count = 0
     for trans in transactions:
         category_id = auto_categorize_transaction(
-            current_user.id, trans['description'] or '', trans['payee'] or '', rules=rules
+            current_user.id, trans['description'] or '', trans['payee'] or '', rules=rules,
+            amount=trans['amount'],
         )
         if category_id:
             db.execute('UPDATE transactions SET category_id = ? WHERE id = ?',
@@ -8373,12 +8531,14 @@ def budgets():
         ORDER BY c.name
     ''', (current_user.id,)).fetchall()
 
-    spending_rows = db.execute('''
-        SELECT t.category_id, t.amount, a.currency as account_currency
+    # Spending net of the month's refunds in the category.
+    spending_rows = db.execute(f'''
+        SELECT t.category_id, {CASH_FLOW_NET_AMOUNT_SQL} AS amount, a.currency as account_currency
         FROM transactions t
+        LEFT JOIN categories c ON t.category_id = c.id AND c.user_id = t.user_id
         JOIN accounts a ON t.account_id = a.id
         WHERE t.user_id = ?
-          AND t.transaction_type = 'expense'
+          AND {CASH_FLOW_ROW_SQL} AND {CASH_FLOW_SIDE_SQL} = 'expense'
           AND strftime('%Y-%m', t.date) = ?
     ''', (current_user.id, selected_month)).fetchall()
 
@@ -8514,16 +8674,18 @@ def reports():
     if period['months']:
         payee_map = {}
         for row in db.execute(f'''
-            SELECT t.payee, t.amount, a.currency AS account_currency
+            SELECT t.payee, {CASH_FLOW_NET_AMOUNT_SQL} AS amount, a.currency AS account_currency
             FROM transactions t
+            LEFT JOIN categories c ON t.category_id = c.id AND c.user_id = t.user_id
             JOIN accounts a ON t.account_id = a.id
-            WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL} AND t.transaction_type = 'expense'
+            WHERE t.user_id = ? AND {CASH_FLOW_ROW_SQL} AND {CASH_FLOW_SIDE_SQL} = 'expense'
               AND t.payee IS NOT NULL AND t.payee != '' AND t.date >= ? AND t.date < ?
         ''', (uid, *month_date_range(period['months']))).fetchall():
             entry = payee_map.setdefault(row['payee'], {'payee': row['payee'], 'total': 0.0, 'count': 0})
             entry['total'] += convert_amount(db, row['amount'], row['account_currency'], base_currency)
             entry['count'] += 1
-        top_payees = sorted(payee_map.values(), key=lambda item: item['total'], reverse=True)[:10]
+        top_payees = sorted((entry for entry in payee_map.values() if entry['total'] > 0),
+                            key=lambda item: item['total'], reverse=True)[:10]
 
     return render_template('reports.html',
                            period=period,

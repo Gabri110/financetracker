@@ -69,6 +69,35 @@ def test_transfers_are_neither_income_nor_spending(client, db, user_id):
     assert ft.category_totals(db, user_id, 'EUR', [month], 'income') == []
 
 
+def test_refunds_net_against_their_category(client, db, user_id):
+    account_id = make_account(db, user_id)
+    month = ft.shift_month(CURRENT, -1)
+    home = add_category(db, user_id, 'Home Test', 'expense')
+    friends = add_category(db, user_id, 'Friends Test', 'expense')
+    salary = add_category(db, user_id, 'Salary Test', 'income')
+    add_tx(db, user_id, account_id, 'expense', 900, month, home)
+    add_tx(db, user_id, account_id, 'income', 450, month, home)  # flatmate's share
+    add_tx(db, user_id, account_id, 'income', 30, month, friends)  # paid back a past dinner
+    add_tx(db, user_id, account_id, 'income', 2000, month, salary)
+    add_tx(db, user_id, account_id, 'expense', 100, month, salary)  # clawback
+    add_tx(db, user_id, account_id, 'income', 5, month)  # uncategorized: by its own type
+
+    [row] = ft.monthly_cash_flow(db, user_id, 'EUR', [month])
+    # Savings stay what the account shows: 2,355 in, 1,000 out.
+    assert (row['income'], row['expenses'], row['savings']) == (1905, 420, 1485)
+    assert [(c['name'], c['total']) for c in ft.category_totals(db, user_id, 'EUR', [month])] == [
+        ('Home Test', 450), ('Friends Test', -30),
+    ]
+    assert [(c['name'], c['total']) for c in ft.category_totals(db, user_id, 'EUR', [month], 'income')] == [
+        ('Salary Test', 1900), ('Uncategorized', 5),
+    ]
+
+    db.execute('INSERT INTO budgets (user_id, category_id, amount) VALUES (?, ?, 500)', (user_id, home))
+    db.commit()
+    page = client.get(f'/budgets?month={month}').get_data(as_text=True)
+    assert '€450.00 / €500.00' in page
+
+
 def test_years_average_their_complete_months(client, db, user_id):
     account_id = make_account(db, user_id)
     add_tx(db, user_id, account_id, 'expense', 100, f'{YEAR - 1}-11')

@@ -229,13 +229,15 @@ new Chart(document.getElementById('monthlyChart'), {
 {% endif %}
 
 {% if expense_categories %}
+{# A category refunded more than it spent is negative: a doughnut can't draw it. #}
+{% set chart_categories = expense_categories | selectattr('total', 'gt', 0) | list %}
 new Chart(document.getElementById('categoryChart'), {
     type: 'doughnut',
     data: {
-        labels: {{ expense_categories | map(attribute='name') | list | tojson }},
+        labels: {{ chart_categories | map(attribute='name') | list | tojson }},
         datasets: [{
-            data: {{ expense_categories | map(attribute='total') | list | tojson }},
-            backgroundColor: {{ expense_categories | map(attribute='color') | list | tojson }},
+            data: {{ chart_categories | map(attribute='total') | list | tojson }},
+            backgroundColor: {{ chart_categories | map(attribute='color') | list | tojson }},
             borderWidth: 0
         }]
     },

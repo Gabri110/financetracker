@@ -43,6 +43,25 @@
                         </select>
                     </div>
 
+                    <div class="row mb-3">
+                        <div class="col">
+                            <label for="min_amount" class="form-label">Amount from</label>
+                            <input type="number" class="form-control" id="min_amount" name="min_amount"
+                                   value="{{ rule.min_amount if rule and rule.min_amount is not none else '' }}"
+                                   min="0" step="0.01" placeholder="any">
+                        </div>
+                        <div class="col">
+                            <label for="max_amount" class="form-label">Amount below</label>
+                            <input type="number" class="form-control" id="max_amount" name="max_amount"
+                                   value="{{ rule.max_amount if rule and rule.max_amount is not none else '' }}"
+                                   min="0" step="0.01" placeholder="any">
+                        </div>
+                        <div class="form-text">
+                            Optional. Only matches transactions whose amount (ignoring sign, in the account's
+                            currency) is at least the first value and below the second.
+                        </div>
+                    </div>
+
                     <div class="mb-3">
                         <label for="priority" class="form-label">Priority</label>
                         <input type="number" class="form-control" id="priority" name="priority"

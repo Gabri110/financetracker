@@ -37,6 +37,13 @@
                         {% if rule.is_regex %}
                         <span class="badge bg-info">Regex</span>
                         {% endif %}
+                        {% if rule.min_amount is not none or rule.max_amount is not none %}
+                        <span class="badge bg-warning text-dark">
+                            {% if rule.min_amount is not none and rule.max_amount is not none %}{{ rule.min_amount|round(2) }} – {{ rule.max_amount|round(2) }}
+                            {% elif rule.min_amount is not none %}&ge; {{ rule.min_amount|round(2) }}
+                            {% else %}&lt; {{ rule.max_amount|round(2) }}{% endif %}
+                        </span>
+                        {% endif %}
                     </td>
                     <td>
                         <span style="color: {{ rule.category_color }};">{{ rule.category_icon }}</span>

@@ -38,8 +38,8 @@
 
                 <div class="text-center py-3">
                     <div class="text-muted small">Current Balance</div>
-                    <div class="fs-3 fw-bold {% if account.calculated_balance >= 0 %}text-success{% else %}text-danger{% endif %}">
-                        {{ account.currency }} {{ "{:,.2f}".format(account.calculated_balance) }}
+                    <div class="fs-3 fw-bold {{ balance_class(account.calculated_balance) }}">
+                        {{ account.currency }} {{ format_amount(account.calculated_balance) }}
                     </div>
                 </div>
 

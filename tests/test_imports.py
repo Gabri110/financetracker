@@ -485,6 +485,25 @@ def add_rule(db, user_id, pattern, category, is_regex=0, match_field='descriptio
     db.commit()
 
 
+def test_rule_amount_range_picks_between_rules(app, db, user_id):
+    employer = category_id(db, user_id, 'Groceries')
+    other = category_id(db, user_id, 'Housing')
+    db.execute(
+        'INSERT INTO category_rules (user_id, category_id, pattern, priority, min_amount) VALUES (?, ?, ?, 10, 1000)',
+        (user_id, employer, 'employer'),
+    )
+    db.execute(
+        'INSERT INTO category_rules (user_id, category_id, pattern, priority, max_amount) VALUES (?, ?, ?, 0, 1000)',
+        (user_id, other, 'employer'),
+    )
+    db.commit()
+    rules = ft.load_category_rules(db, user_id)
+    assert ft.auto_categorize_transaction(user_id, 'EMPLOYER', '', rules, amount=1487.55) == employer
+    assert ft.auto_categorize_transaction(user_id, 'EMPLOYER', '', rules, amount=Decimal('-100')) == other
+    # No known amount: a rule with a range can't match.
+    assert ft.auto_categorize_transaction(user_id, 'EMPLOYER', '', rules) is None
+
+
 def test_regex_rules_are_not_lowercased(app, db, user_id):
     add_rule(db, user_id, r'^\D+$', 'Groceries', is_regex=1)  # lowercased this became \d
     rules = ft.load_category_rules(db, user_id)
@@ -577,3 +596,82 @@ def test_database_backup_is_a_complete_sqlite_file(client, db, user_id, tmp_path
     assert copy.execute("SELECT COUNT(*) FROM accounts WHERE account_type = 'investment'").fetchone()[0] == 1
     assert copy.execute('PRAGMA user_version').fetchone()[0] == len(ft.MIGRATIONS)
     copy.close()
+
+
+def test_bank_transfer_without_a_category_is_an_internal_transfer(app, db, user_id):
+    internal = db.execute(
+        "INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Transferencia interna', 'transfer')",
+        (user_id,),
+    ).lastrowid
+    account_id = make_account(db, user_id)
+    ft.upsert_bank_transactions(db, user_id, [bank_row(account_id, '-50', transaction_type='transfer')])
+    assert db.execute('SELECT category_id FROM transactions').fetchone()[0] == internal
+
+
+def test_banks_own_category_label_maps_to_the_matching_category(app, db, user_id):
+    categories = db.execute('SELECT * FROM categories WHERE user_id = ?', (user_id,)).fetchall()
+    groceries = category_id(db, user_id, 'Groceries')
+    db.execute("UPDATE categories SET name = 'Alimentación' WHERE id = ?", (groceries,))
+    db.commit()
+    categories = db.execute('SELECT * FROM categories WHERE user_id = ?', (user_id,)).fetchall()
+    found, by_rule = ft.match_import_category(user_id, [], categories, 'Lidl', 'Lidl', 'groceries')
+    assert (found, by_rule) == (groceries, False)
+
+
+def own_transfer_rows(revolut_id, tr_id, revolut_type='transfer', tr_type='income', **tr_overrides):
+    """Revolut -> Trade Republic: 500 out of one, 500 into the other, both naming you."""
+    revolut = bank_row(revolut_id, '-500', transaction_type=revolut_type, id_transaction='rev_out',
+                       description='To Jamie Ángel Sample | Savings', payee='')
+    trade_republic = bank_row(tr_id, '500', transaction_type=tr_type, id_transaction='tr_in',
+                              description='Incoming transfer from Jamie Angel Sample (ES00)', payee='',
+                              date='2026-03-03')
+    trade_republic.update(tr_overrides)
+    return revolut, trade_republic
+
+
+def legs(db):
+    return {row['id_transaction']: (row['transaction_type'], row['amount'], row['transfer_peer_id'] is not None)
+            for row in db.execute('SELECT * FROM transactions')}
+
+
+def test_an_income_that_is_your_own_transfer_is_paired_with_its_other_leg(app, db, user_id):
+    revolut, tr = make_account(db, user_id, 'Revolut'), make_account(db, user_id, 'Trade Republic')
+    out_leg, in_leg = own_transfer_rows(revolut, tr)
+    ft.upsert_bank_transactions(db, user_id, [out_leg])
+    ft.upsert_bank_transactions(db, user_id, [in_leg])
+    assert legs(db) == {'rev_out': ('transfer', -500.0, True), 'tr_in': ('transfer', 500.0, True)}
+    peers = dict(db.execute('SELECT id, transfer_peer_id FROM transactions').fetchall())
+    assert {peers[peer]: peer for peer in peers.values()} == peers
+
+
+def test_an_expense_imported_after_its_transfer_leg_is_paired_too(app, db, user_id):
+    revolut, tr = make_account(db, user_id, 'Revolut'), make_account(db, user_id, 'Trade Republic')
+    out_leg, in_leg = own_transfer_rows(revolut, tr, revolut_type='expense', tr_type='transfer')
+    ft.upsert_bank_transactions(db, user_id, [in_leg])
+    ft.upsert_bank_transactions(db, user_id, [out_leg])
+    assert legs(db) == {'rev_out': ('transfer', -500.0, True), 'tr_in': ('transfer', 500.0, True)}
+
+
+def test_the_same_amount_from_someone_else_stays_income(app, db, user_id):
+    revolut, tr = make_account(db, user_id, 'Revolut'), make_account(db, user_id, 'Trade Republic')
+    out_leg, in_leg = own_transfer_rows(revolut, tr, description='Bizum payment from: Alex Q. | dinner')
+    ft.upsert_bank_transactions(db, user_id, [out_leg, in_leg])
+    assert legs(db)['tr_in'] == ('income', 500.0, False)
+
+
+def test_an_ambiguous_own_transfer_is_left_alone(app, db, user_id):
+    revolut, tr = make_account(db, user_id, 'Revolut'), make_account(db, user_id, 'Trade Republic')
+    out_leg, in_leg = own_transfer_rows(revolut, tr)
+    ft.upsert_bank_transactions(db, user_id, [out_leg, {**out_leg, 'id_transaction': 'rev_out_2'}, in_leg])
+    assert legs(db)['tr_in'] == ('income', 500.0, False)
+
+
+def test_a_reimport_does_not_pair_again_what_you_split(app, db, user_id):
+    revolut, tr = make_account(db, user_id, 'Revolut'), make_account(db, user_id, 'Trade Republic')
+    out_leg, in_leg = own_transfer_rows(revolut, tr)
+    ft.upsert_bank_transactions(db, user_id, [out_leg, in_leg])
+    db.execute("UPDATE transactions SET transfer_peer_id = NULL")
+    db.execute("UPDATE transactions SET transaction_type = 'income', amount = 500 WHERE id_transaction = 'tr_in'")
+    db.commit()
+    ft.upsert_bank_transactions(db, user_id, [out_leg, in_leg])
+    assert legs(db)['tr_in'] == ('income', 500.0, False)
