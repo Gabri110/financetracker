@@ -6,17 +6,56 @@
 
 {% block content %}
 <div class="page-header d-flex flex-wrap justify-content-between align-items-center gap-2">
-    <div>
-        <h1 class="mb-0"><i class="bi bi-speedometer2"></i> Overview</h1>
-        <div class="text-muted">
-            Net worth <strong class="text-body">{{ format_currency(net_worth, base_currency) }}</strong>
-            &middot; cash {{ format_currency(cash_balance, base_currency) }}
-            &middot; invested {{ format_currency(investments.total_portfolio_value, base_currency) }}
-        </div>
-    </div>
+    <h1 class="mb-0"><i class="bi bi-speedometer2"></i> Overview</h1>
     <a href="{{ url_for('add_transaction') }}" class="btn btn-primary">
         <i class="bi bi-plus-lg"></i> Add Transaction
     </a>
+</div>
+
+<!-- What you have -->
+<div class="row g-3 mb-4">
+    <div class="col-md-4">
+        <div class="card stat-card h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <div>
+                    <div class="stat-label">Liquidity</div>
+                    <div class="stat-value stat-value-lg {{ balance_class(cash_balance) }}">{{ format_currency(cash_balance, base_currency) }}</div>
+                </div>
+                <div class="stat-icon bg-success bg-opacity-10 text-success"><i class="bi bi-wallet2"></i></div>
+            </div>
+            <small class="text-muted">
+                {% for entry in cash_by_currency %}
+                {{ format_currency(entry.amount, entry.currency) }}{% if entry.currency != base_currency %} (&asymp; {{ format_currency(entry.base, base_currency) }}){% endif %}{% if not loop.last %} &middot; {% endif %}
+                {% else %}
+                No cash accounts yet
+                {% endfor %}
+            </small>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="card stat-card h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <div>
+                    <div class="stat-label">Invested</div>
+                    <div class="stat-value stat-value-lg text-primary">{{ format_currency(investments.total_portfolio_value, base_currency) }}</div>
+                </div>
+                <div class="stat-icon bg-primary bg-opacity-10 text-primary"><i class="bi bi-graph-up-arrow"></i></div>
+            </div>
+            <small class="text-muted">Portfolio value at current prices</small>
+        </div>
+    </div>
+    <div class="col-md-4">
+        <div class="card stat-card h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <div>
+                    <div class="stat-label">Net worth</div>
+                    <div class="stat-value stat-value-lg">{{ format_currency(net_worth, base_currency) }}</div>
+                </div>
+                <div class="stat-icon bg-secondary bg-opacity-10 text-secondary"><i class="bi bi-bank"></i></div>
+            </div>
+            <small class="text-muted">Liquidity + investments (a cash account linked to a holding counts once)</small>
+        </div>
+    </div>
 </div>
 
 <!-- Cash flow -->

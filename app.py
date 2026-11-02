@@ -3222,10 +3222,14 @@ def dashboard():
         acc for acc in get_accounts_with_balances(db, uid)
         if not acc['hidden_from_dashboard'] and not is_investment_portfolio(acc)
     ]
-    cash_balance = sum(
-        convert_amount(db, acc['calculated_balance'], acc['currency'], base_currency)
-        for acc in accounts
-    )
+    # Liquidity: the cash accounts, by currency and in base currency, largest first.
+    cash_by_currency = {}
+    for acc in accounts:
+        entry = cash_by_currency.setdefault(acc['currency'], {'currency': acc['currency'], 'amount': 0.0, 'base': 0.0})
+        entry['amount'] += acc['calculated_balance'] or 0
+        entry['base'] += convert_amount(db, acc['calculated_balance'] or 0, acc['currency'], base_currency)
+    cash_by_currency = sorted(cash_by_currency.values(), key=lambda entry: entry['base'], reverse=True)
+    cash_balance = sum(entry['base'] for entry in cash_by_currency)
 
     current_month = datetime.now().strftime('%Y-%m')
     period = cash_flow_period(db, uid, '12m', current_month)
@@ -3245,6 +3249,7 @@ def dashboard():
     return render_template('dashboard.html',
                            accounts=accounts,
                            cash_balance=cash_balance,
+                           cash_by_currency=cash_by_currency,
                            net_worth=cash_balance + investment_data['total_portfolio_value'] - linked_counted,
                            period=period,
                            chart_data=chart_data,

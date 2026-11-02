@@ -167,5 +167,18 @@ def test_overview_totals_count_a_linked_cash_account_once(client, db, user_id):
 
     page = client.get('/dashboard').get_data(as_text=True)
     # Cash 1,000 + portfolio 2,100, of which 1,000 is that same cash account.
-    assert 'Net worth <strong class="text-body">€2,100.00</strong>' in page
+    assert 'Net worth</div>\n                    <div class="stat-value stat-value-lg">€2,100.00</div>' in page
     assert 'World ETF' in page
+
+
+def test_liquidity_is_the_cash_accounts_in_euros_by_currency(client, db, user_id):
+    eur_id = make_account(db, user_id, 'Main')
+    usd_id = make_account(db, user_id, 'Dollars', currency='USD')
+    add_tx(db, user_id, eur_id, 'income', 500, CURRENT)
+    add_tx(db, user_id, usd_id, 'income', 100, CURRENT)
+    make_investment_account(db, user_id)  # a portfolio is not liquidity
+
+    page = client.get('/dashboard').get_data(as_text=True)
+    # 500 EUR + 100 USD at the test rate of 0.9.
+    assert 'stat-value stat-value-lg text-success">€590.00</div>' in page
+    assert '€500.00 &middot;' in page and '$100.00 (&asymp; €90.00)' in page
