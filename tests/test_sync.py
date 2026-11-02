@@ -342,6 +342,21 @@ def test_revolut_fund_pocket_becomes_a_money_market_fund_holding(db, user_id):
     assert db.execute('SELECT COUNT(*) FROM investment_valuations').fetchone()[0] == 2
 
 
+def test_revolut_fund_history_replaces_a_hand_valued_holding(db, user_id):
+    # A fund pocket valued by hand so far: its first import must not add the
+    # pocket's history on top of the typed-in amount.
+    write_source_file('revolut', '2026_03_06_sync.csv', revolut_fund_csv())
+    funds_id = make_investment_account(db, user_id, 'Funds')
+    make_holding(db, user_id, funds_id, 'Money Market Fund', 1, 2411, 2411, name='Fondos Monetarios Flexibles EUR')
+    import_with_settings(db, user_id, 'revolut', {
+        'currency_accounts': {'EUR': make_account(db, user_id, 'Revolut EUR')}, 'enabled_currencies': ['EUR'],
+        'create_investments': True, 'investment_account_id': funds_id,
+    })
+    holding = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Fondos Monetarios Flexibles EUR'"
+                         ).fetchone()
+    assert (holding['avg_cost'], holding['current_price']) == (2410, 2411)
+
+
 def test_parse_revolut_curl():
     session = sync_connectors.parse_revolut_curl(REVOLUT_CURL)
 
@@ -970,3 +985,59 @@ def test_trade_republic_saveback_reward_is_gross_so_its_tax_is_taken_once(db, us
     parsed = ft.parse_trade_republic_csv(csv_out)['rows']
     assert {row['id_transaction']: row['amount'] for row in parsed} == {
         'tr_sb1_reward': Decimal('10.00'), 'tr_sb1_reward_tax': Decimal('-1.90'), 'tr_sb1': Decimal('-8.10')}
+
+
+# --- automatic sync on opening the app -----------------------------------------
+
+@pytest.fixture
+def unattended_runs(db, user_id, monkeypatch):
+    """Trade Republic imported once and Bankinter connected, both connectors stubbed."""
+    save_setting(db, user_id, 'bank_import.trade_republic', {'account_id': 1})
+    save_setting(db, user_id, 'enable_banking.bankinter', CONSENT)
+    runs = []
+    monkeypatch.setattr(ft, 'sync_trade_republic', lambda *args: runs.append('trade_republic') or [
+        ('Trade Republic: imported 2 new', 'success')])
+    monkeypatch.setattr(ft, 'sync_open_banking', lambda db, user_id, source: runs.append(source) or [])
+    return runs
+
+
+def test_opening_the_app_syncs_the_unattended_sources_once(client, db, user_id, unattended_runs):
+    assert 'id="auto-sync"' in client.get('/dashboard').get_data(as_text=True)
+
+    response = client.post('/sync/auto')
+    assert response.get_json() == {'messages': [{'text': 'Trade Republic: imported 2 new', 'category': 'success'}]}
+    assert unattended_runs == ['trade_republic', 'bankinter']
+
+    # Not due again for a while: no banner, and a second tab's request does nothing.
+    assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
+    assert client.post('/sync/auto').get_json() == {'messages': []}
+    assert unattended_runs == ['trade_republic', 'bankinter']
+
+
+def test_auto_sync_skips_a_source_synced_by_hand_recently(client, db, user_id, unattended_runs):
+    save_setting(db, user_id, 'sync.trade_republic', {'ran_at': datetime.now().isoformat(timespec='seconds')})
+    client.post('/sync/auto')
+    assert unattended_runs == ['bankinter']
+
+
+def test_auto_sync_runs_again_after_the_interval(client, db, user_id, unattended_runs):
+    earlier = datetime.now() - ft.AUTO_SYNC_INTERVAL - timedelta(minutes=1)
+    save_setting(db, user_id, 'sync.auto', {'last_run': earlier.isoformat(timespec='seconds')})
+    assert 'id="auto-sync"' in client.get('/dashboard').get_data(as_text=True)
+
+
+def test_auto_sync_can_be_turned_off(client, db, user_id, unattended_runs):
+    client.post('/sync/auto/settings', data={})
+    assert setting(db, user_id, 'sync.auto')['enabled'] is False
+    assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
+    assert client.post('/sync/auto').get_json() == {'messages': []}
+    assert unattended_runs == []
+
+
+def test_auto_sync_never_runs_in_debug_mode(client, unattended_runs, monkeypatch):
+    monkeypatch.setattr(ft.app, 'debug', True)
+    assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
+
+
+def test_auto_sync_needs_a_connected_source(client):
+    assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)

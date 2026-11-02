@@ -2325,6 +2325,60 @@ def get_valuation_tracked_ytd(db, user_id, holding, current_value, year):
     return current_value - (start_value + contributions)
 
 
+def get_average_invested_capital(db, user_id, holding_id, start_date, end_date, start_value=Decimal(0)):
+    """Money a holding had at work on average between start_date and end_date (the
+    Modified Dietz denominator): start_value plus each deposit/withdrawal in the period
+    weighted by the share of the period it stayed invested. Dividing a return by it
+    instead of by the money in the holding today keeps a fund that most money has
+    already left from showing an inflated %. None when the period or the capital is empty."""
+    start = datetime.strptime(start_date, '%Y-%m-%d')
+    end = datetime.strptime(end_date, '%Y-%m-%d')
+    period_days = (end - start).days
+    if period_days <= 0:
+        return None
+    capital = start_value
+    for row in db.execute(
+        '''SELECT operation_type, amount, operation_date FROM investment_operations
+           WHERE user_id = ? AND holding_id = ? AND operation_date >= ? AND operation_date <= ?
+             AND operation_type IN ('deposit', 'buy', 'sell', 'withdrawal')''',
+        (user_id, holding_id, start_date, end_date),
+    ).fetchall():
+        amount = Decimal(str(row['amount'] or 0))
+        if row['operation_type'] in ('sell', 'withdrawal'):
+            amount = -amount
+        days_invested = (end - datetime.strptime(row['operation_date'][:10], '%Y-%m-%d')).days
+        capital += amount * days_invested / period_days
+    return capital if capital > 0 else None
+
+
+def get_total_value_return_bases(db, user_id, holding, year):
+    """(all-time, year-to-date) average invested capital of a total-value holding
+    (Mintos, money market fund), measured up to its newest valuation or movement.
+    None for a holding without movements (valued by hand)."""
+    first_flow, last_flow = db.execute(
+        '''SELECT MIN(operation_date), MAX(operation_date) FROM investment_operations
+           WHERE user_id = ? AND holding_id = ? AND operation_type IN ('deposit', 'withdrawal')''',
+        (user_id, holding['id']),
+    ).fetchone()
+    if not first_flow:
+        return None
+    latest = get_latest_valuation(db, user_id, holding['id'])
+    end_date = max(last_flow, latest['valuation_date'] if latest else '')[:10]
+    all_time = get_average_invested_capital(db, user_id, holding['id'], first_flow[:10], end_date)
+
+    year_start = f'{year}-01-01'
+    if first_flow >= year_start:
+        return all_time, all_time
+    # Value at the turn of the year: the last valuation before it (or nothing) plus
+    # the money that came in between, at zero return.
+    before = get_latest_valuation(db, user_id, holding['id'], before=year_start)
+    start_value = get_net_contributions(db, user_id, holding['id'], before['valuation_date'] if before else '',
+                                        f'{int(year) - 1}-12-31')
+    if before:
+        start_value += Decimal(str(before['total_value'] or 0))
+    return all_time, get_average_invested_capital(db, user_id, holding['id'], year_start, end_date, start_value)
+
+
 def get_linked_cash_components(db, user_id, holding, year):
     """For a holding linked to a cash account: (value, cost basis, currency, interest
     this year). The value is the account's balance and the cost basis that balance
@@ -2457,6 +2511,17 @@ def build_investment_dashboard_data(db, user_id, base_currency):
                 ytd_return_base = total_return_abs_base
         item['ytd_return_base'] = round(ytd_return_base, 2)
         item['ytd_return_pct'] = round(ytd_return_base / converted_cost * 100, 6) if converted_cost > 0 else None
+        bases = None
+        if row['asset_class'] in TOTAL_VALUE_CLASSES and not linked:
+            bases = get_total_value_return_bases(db, user_id, row, current_year)
+        if bases:
+            # Money moves in and out of these all the time: measure the % against the
+            # money they had on average, not the balance left today.
+            for pct_key, return_key, basis in zip(
+                ('total_return_pct', 'ytd_return_pct'), ('total_return_abs_base', 'ytd_return_base'), bases,
+            ):
+                basis_base = convert_amount(db, float(basis), value_currency, base_currency) if basis else 0
+                item[pct_key] = round(item[return_key] / basis_base * 100, 6) if basis_base > 0 else None
         normalized_holdings.append(item)
 
     unrealized_gain = total_portfolio_value - invested_capital
@@ -5614,6 +5679,17 @@ def import_revolut_fund_ops(db, user_id, investment_account_id, fund_rows):
 
         has_history = db.execute('SELECT 1 FROM investment_operations WHERE user_id = ? AND holding_id = ? LIMIT 1',
                                  (user_id, holding['id'])).fetchone()
+        if not has_history:
+            # A holding valued by hand until now (the USD/GBP funds, which the wallet
+            # export leaves out): the pocket's own history replaces the typed-in money
+            # put in, and its value too unless a hand valuation holds it.
+            has_valuation = db.execute('SELECT 1 FROM investment_valuations WHERE user_id = ? AND holding_id = ? LIMIT 1',
+                                       (user_id, holding['id'])).fetchone()
+            db.execute(
+                f'''UPDATE investment_holdings SET quantity = 1, avg_cost = 0{'' if has_valuation else ', current_price = 0'}
+                    WHERE id = ? AND user_id = ?''',
+                (holding['id'], user_id),
+            )
         first = rows[0]
         opening = first['balance'] - (first['amount'] if first['operation'] == 'DEPOSIT' else -first['amount'])
         opening_id = f"{first['id_transaction']}_opening"
@@ -6638,6 +6714,7 @@ def sync_page():
         sources=sources,
         revolut_categories=revolut_categories,
         mintos=mintos,
+        auto_sync=get_user_setting(db, current_user.id, 'sync.auto', None) or {},
         enable_banking_configured=bool(
             os.environ.get('ENABLE_BANKING_APP_ID') and os.environ.get('ENABLE_BANKING_KEY_PATH')
         ),
@@ -6889,14 +6966,84 @@ def sync_all():
     curl_text = request.form.get('curl', '')
     if curl_text.strip():
         messages += run_sync_step('Revolut', lambda: sync_revolut(db, user_id, curl_text))
-    if get_user_setting(db, user_id, 'bank_import.trade_republic', None):
-        messages += run_sync_step('Trade Republic', lambda: sync_trade_republic(db, user_id))
-    for source, config in BANK_IMPORT_SOURCES.items():
-        if config.get('open_banking') and get_user_setting(db, user_id, f'enable_banking.{source}', None):
-            messages += run_sync_step(config['label'], lambda source=source: sync_open_banking(db, user_id, source))
+    for source, label, step in unattended_sync_steps(db, user_id):
+        messages += run_sync_step(label, step)
     if not messages:
         messages.append(('Nothing to sync yet: connect a source below first.', 'info'))
     flash_sync_messages(messages)
+    return redirect(url_for('sync_page'))
+
+
+def unattended_sync_steps(db, user_id):
+    """[(source, label, step)] for the connectors that sync without anything pasted:
+    Trade Republic once imported, and every bank with an Enable Banking consent.
+    (Revolut needs a fresh cURL each time.)"""
+    steps = []
+    if get_user_setting(db, user_id, 'bank_import.trade_republic', None):
+        steps.append(('trade_republic', 'Trade Republic', lambda: sync_trade_republic(db, user_id)))
+    for source, config in BANK_IMPORT_SOURCES.items():
+        if config.get('open_banking') and get_user_setting(db, user_id, f'enable_banking.{source}', None):
+            steps.append((source, config['label'], lambda source=source: sync_open_banking(db, user_id, source)))
+    return steps
+
+
+# Opening the app syncs at most this often, and skips a source synced by hand
+# within it: banks answer only ~4 unattended PSD2 requests a day.
+AUTO_SYNC_INTERVAL = timedelta(hours=6)
+
+
+def auto_sync_due(db, user_id):
+    """Whether opening a page should start an automatic sync. Never in debug mode:
+    the debugger can show a failing sync's frames, bank tokens included."""
+    if app.debug:
+        return False
+    settings = get_user_setting(db, user_id, 'sync.auto', None) or {}
+    if not settings.get('enabled', True) or not unattended_sync_steps(db, user_id):
+        return False
+    last = settings.get('last_run')
+    return not last or datetime.now() - datetime.fromisoformat(last) >= AUTO_SYNC_INTERVAL
+
+
+def current_user_auto_sync_due():
+    if not has_app_context() or not current_user.is_authenticated:
+        return False
+    return auto_sync_due(get_db(), current_user.id)
+
+
+app.jinja_env.globals['auto_sync_due'] = current_user_auto_sync_due
+
+
+@app.route('/sync/auto', methods=['POST'])
+@login_required
+def sync_auto():
+    """Started by the page script when auto_sync_due: syncs the unattended sources
+    not synced in the last AUTO_SYNC_INTERVAL and answers their messages as JSON."""
+    db = get_db()
+    user_id = current_user.id
+    if not auto_sync_due(db, user_id):
+        return jsonify({'messages': []})
+    settings = get_user_setting(db, user_id, 'sync.auto', None) or {}
+    # Claimed before the slow part, so a second tab doesn't start another run.
+    set_user_setting(db, user_id, 'sync.auto', {**settings, 'last_run': datetime.now().isoformat(timespec='seconds')})
+    db.commit()
+    messages = []
+    for source, label, step in unattended_sync_steps(db, user_id):
+        last = (get_user_setting(db, user_id, f'sync.{source}', None) or {}).get('ran_at')
+        if last and datetime.now() - datetime.fromisoformat(last) < AUTO_SYNC_INTERVAL:
+            continue
+        messages += run_sync_step(label, step)
+    return jsonify({'messages': [{'text': text, 'category': category} for text, category in messages]})
+
+
+@app.route('/sync/auto/settings', methods=['POST'])
+@login_required
+def sync_auto_settings():
+    db = get_db()
+    settings = get_user_setting(db, current_user.id, 'sync.auto', None) or {}
+    enabled = request.form.get('enabled') == 'on'
+    set_user_setting(db, current_user.id, 'sync.auto', {**settings, 'enabled': enabled})
+    db.commit()
+    flash('Automatic sync is on.' if enabled else 'Automatic sync is off.', 'success')
     return redirect(url_for('sync_page'))
 
 

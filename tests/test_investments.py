@@ -15,6 +15,10 @@ def dashboard_item(db, user_id, holding_id):
     return next(item for item in data['holdings'] if item['id'] == holding_id)
 
 
+def days(start, end):
+    return (datetime.strptime(end, '%Y-%m-%d') - datetime.strptime(start, '%Y-%m-%d')).days
+
+
 def valuation_returns(db, holding_id):
     return [
         row['return_amount'] for row in db.execute(
@@ -381,8 +385,44 @@ def test_money_market_fund_return_counts_withdrawals_and_shows_a_percentage(clie
     })
     item = dashboard_item(db, user_id, holding_id)
     assert item['total_return_abs_base'] == pytest.approx(12)
-    assert item['total_return_pct'] == pytest.approx(2)
+    # The % is on the money it had on average (1000, less the 400 for the month after
+    # March 1st), not on the 600 left: 12 / 600 would overstate it.
+    capital = 1000 - 400 * days(f'{YEAR}-03-01', f'{YEAR}-04-01') / days(f'{YEAR}-01-10', f'{YEAR}-04-01')
+    assert item['total_return_pct'] == pytest.approx(12 / capital * 100)
+    assert item['ytd_return_pct'] == pytest.approx(item['total_return_pct'])
     assert valuation_returns(db, holding_id) == [12]
+
+
+def test_money_market_fund_ytd_percentage_starts_from_the_value_at_new_year(client, db, user_id):
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'Money Market Fund', 1, 0, 0, name='Fund EUR')
+    for operation_type, amount, day in (('deposit', '1000', f'{YEAR - 1}-07-01'),
+                                        ('withdrawal', '500', f'{YEAR}-01-31')):
+        if operation_type == 'withdrawal':
+            client.post('/investments/evolution/add', data={
+                'holding_id': holding_id, 'valuation_date': f'{YEAR - 1}-12-31', 'total_value': '1050',
+            })
+        client.post('/investments/operations/add', data={
+            'account_id': account_id, 'holding_id': holding_id, 'operation_type': operation_type,
+            'quantity': '0', 'price_per_unit': '0', 'amount': amount, 'currency': 'EUR', 'operation_date': day,
+        })
+    client.post('/investments/evolution/add', data={
+        'holding_id': holding_id, 'valuation_date': f'{YEAR}-03-01', 'total_value': '560',
+    })
+
+    item = dashboard_item(db, user_id, holding_id)
+    assert (item['total_return_abs_base'], item['ytd_return_base']) == (60, 10)
+    withdrawn_share = days(f'{YEAR}-01-31', f'{YEAR}-03-01')
+    all_time = 1000 - 500 * withdrawn_share / days(f'{YEAR - 1}-07-01', f'{YEAR}-03-01')
+    this_year = 1050 - 500 * withdrawn_share / days(f'{YEAR}-01-01', f'{YEAR}-03-01')
+    assert item['total_return_pct'] == pytest.approx(60 / all_time * 100)
+    assert item['ytd_return_pct'] == pytest.approx(10 / this_year * 100)
+
+
+def test_a_hand_valued_money_market_fund_keeps_its_plain_percentage(db, user_id):
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'Money Market Fund', 1, 100, 103, name='Fund USD')
+    assert dashboard_item(db, user_id, holding_id)['total_return_pct'] == pytest.approx(3)
 
 
 def test_a_holding_linked_to_a_cash_account_earns_its_interest(client, db, user_id):

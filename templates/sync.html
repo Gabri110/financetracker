@@ -45,6 +45,22 @@
             </div>
         </form>
 
+        <form method="POST" action="{{ url_for('sync_auto_settings') }}" class="card mb-4">
+            <div class="card-body d-flex flex-wrap gap-2 align-items-center justify-content-between">
+                <div class="form-check mb-0">
+                    <input class="form-check-input" type="checkbox" id="auto-sync-enabled" name="enabled"
+                           {% if auto_sync.get('enabled', true) %}checked{% endif %} onchange="this.form.submit()">
+                    <label class="form-check-label small" for="auto-sync-enabled">
+                        Sync Trade Republic and connected banks when I open the app (at most every 6 hours;
+                        a source synced by hand in that time is skipped).
+                    </label>
+                </div>
+                <span class="small text-muted">
+                    {% if auto_sync.last_run %}Last automatic sync: {{ auto_sync.last_run | replace('T', ' ') }}{% endif %}
+                </span>
+            </div>
+        </form>
+
         {% for source in sources %}
         <div class="card mb-4">
             <div class="card-header d-flex justify-content-between align-items-center">

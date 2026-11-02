@@ -106,7 +106,9 @@ folders) on the `/data` volume.
 - `TOTAL_VALUE_CLASSES` (Mintos Lending, Money Market Fund) hold one total value: quantity 1,
   `avg_cost` = money put in, `current_price` = value. `deposit`/`withdrawal` operations go
   through `apply_total_value_flow`; evolutions set the value. Revolut's money-market fund
-  pockets import this way (`import_revolut_fund_ops`, valued at the pocket's running balance).
+  pockets import this way (`import_revolut_fund_ops`, valued at the pocket's running balance;
+  a holding valued by hand until then has its typed-in amounts replaced). Their return % is
+  on the average money invested (`get_average_invested_capital`, Modified Dietz), not today's balance.
 - A holding with `linked_account_id` mirrors a cash account (e.g. a 3% current account): its
   value is that account's balance and its return the income in `linked_category_id`
   (`get_linked_cash_components`), plus its own dividend operations.
@@ -127,7 +129,11 @@ folders) on the `/data` volume.
   differences, except Private Equity Fund holdings, which take TR's quantity (it includes
   paid, unsettled savings-plan units).
   State lives in user settings: `sync.<source>`, `enable_banking.<source>`,
-  `revolut.custom_categories`. See `INSTALL.md`.
+  `revolut.custom_categories`, `sync.auto`. See `INSTALL.md`.
+- Automatic sync: when `auto_sync_due` (on by default, never in debug mode, at most every
+  `AUTO_SYNC_INTERVAL`), `base.html` shows a banner whose script POSTs `/sync/auto`, which runs
+  `unattended_sync_steps` (Trade Republic + Enable Banking banks; Revolut needs a pasted cURL),
+  skipping a source synced in that interval, and answers the messages as JSON.
 
 ## Data & secrets
 

@@ -336,6 +336,13 @@
                     {% endif %}
                 {% endwith %}
 
+                {% if auto_sync_due() %}
+                    <div class="alert alert-info small" role="status" id="auto-sync" data-url="{{ url_for('sync_auto') }}">
+                        <span class="spinner-border spinner-border-sm me-1"></span>
+                        Syncing Trade Republic and your banks in the background…
+                    </div>
+                {% endif %}
+
                 {% if g.missing_rates %}
                     <div class="alert alert-warning" role="alert">
                         <i class="bi bi-exclamation-triangle"></i>
@@ -374,6 +381,46 @@
         document.querySelectorAll('form:not([data-allow-autocomplete])').forEach(function (form) {
             form.setAttribute('autocomplete', 'off');
         });
+
+        // Automatic sync on opening the app: the server decides it's due, this runs it
+        // and shows what each source reported (as text, never as HTML).
+        (function () {
+            var box = document.getElementById('auto-sync');
+            if (!box) { return; }
+            function show(messages) {
+                box.textContent = '';
+                box.className = 'alert alert-secondary small alert-dismissible';
+                var title = document.createElement('div');
+                title.className = 'fw-bold';
+                title.textContent = messages.length ? 'Automatic sync finished.' : 'Automatic sync: nothing new to fetch.';
+                box.appendChild(title);
+                messages.forEach(function (message) {
+                    var line = document.createElement('div');
+                    line.className = message.category === 'danger' ? 'text-danger'
+                        : message.category === 'warning' ? 'text-warning-emphasis' : '';
+                    line.textContent = message.text;
+                    box.appendChild(line);
+                });
+                if (messages.length) {
+                    var reload = document.createElement('a');
+                    reload.href = window.location.href;
+                    reload.textContent = 'Reload to see the new numbers';
+                    box.appendChild(reload);
+                }
+                var close = document.createElement('button');
+                close.type = 'button';
+                close.className = 'btn-close';
+                close.setAttribute('data-bs-dismiss', 'alert');
+                box.appendChild(close);
+            }
+            fetch(box.dataset.url, {method: 'POST', credentials: 'same-origin'})
+                .then(function (response) {
+                    if (!response.ok) { throw new Error(response.status); }
+                    return response.json();
+                })
+                .then(function (data) { show(data.messages || []); })
+                .catch(function () { show([{text: 'The automatic sync could not run. Use the Sync page.', category: 'danger'}]); });
+        })();
     </script>
     {% block extra_js %}{% endblock %}
 </body>
