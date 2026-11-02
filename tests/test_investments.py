@@ -450,8 +450,14 @@ def test_a_holding_linked_to_a_cash_account_earns_its_interest(client, db, user_
     item = dashboard_item(db, user_id, holding_id)
     assert (item['current_value_base'], item['invested_value_base']) == (1007.5, 1000)
     assert item['total_return_abs_base'] == pytest.approx(7.5)
-    assert item['total_return_pct'] == pytest.approx(0.75)
     assert item['ytd_return_base'] == pytest.approx(2.5)
+    # The % is on the account's average balance since its first transaction.
+    today = datetime.now().strftime('%Y-%m-%d')
+    period, this_year = days(f'{YEAR - 1}-12-01', today), days(f'{YEAR}-01-01', today)
+    average = 1000 + 5 * days(f'{YEAR - 1}-12-31', today) / period + 2.5 * days(f'{YEAR}-01-31', today) / period
+    average_this_year = 1005 + 2.5 * days(f'{YEAR}-01-31', today) / this_year
+    assert item['total_return_pct'] == pytest.approx(7.5 / average * 100, abs=1e-5)
+    assert item['ytd_return_pct'] == pytest.approx(2.5 / average_this_year * 100, abs=1e-5)
 
 
 def test_holding_link_ignores_accounts_and_categories_that_dont_fit(client, db, user_id):

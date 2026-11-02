@@ -169,6 +169,9 @@ TOTAL_VALUE_CLASSES = ('Mintos Lending', 'Money Market Fund')
 SYNTHETIC_RETURN_NOTE_PREFIX = 'Auto return from valuation'
 INVESTMENT_INCOME_PROFILES = ('fixed', 'variable')
 INVESTMENT_MARKET_SYNCABLE_CLASSES = ('ETF', 'IF', 'Fixed Income Fund', 'Private Equity Fund')
+# The Revolut money-market fund's name on transfers in and out of its pocket
+# (Spanish and English app).
+REVOLUT_FUND_POCKET_NAMES = ('Fondos Monetarios Flexibles', 'Flexible Cash Funds')
 BANK_IMPORT_SOURCES = {
     'revolut': {
         'label': 'Revolut',
@@ -228,6 +231,23 @@ BANK_IMPORT_SOURCES = {
         'multi_currency': True,
         'investments': False,
         'open_banking': {'aspsp': 'ING', 'country': 'ES', 'id_prefix': 'ing'},
+    },
+    # Revolut's current accounts through Enable Banking, so they sync unattended.
+    # From its cut-over date (the bank import's from-date, set on the first import
+    # to the newest wallet-sync row) the wallet cURL only adds the fund pockets.
+    'revolut_bank': {
+        'label': 'Revolut (bank feed)',
+        'folder': os.path.join(RAW_DATA_DIR, 'revolut_bank'),
+        'extensions': ('.csv',),
+        'multi_currency': True,
+        'investments': True,
+        'investments_label': 'Transfers to and from the money-market fund become deposits and withdrawals '
+                             'of its "Fondos Monetarios Flexibles" holding (a wallet cURL sync adds its value)',
+        # Currency exchanges arrive as plain text here (the wallet sync types them).
+        'default_transfer_patterns': [*REVOLUT_FUND_POCKET_NAMES, 'Exchanged to', 'Exchanged from',
+                                      'investment account', 'Iberia Cards', 'MyInvestor'],
+        # One IBAN for every currency account: they're told apart by currency.
+        'open_banking': {'aspsp': 'Revolut', 'country': 'ES', 'id_prefix': 'rvb', 'key_by_currency': True},
     },
     # Archived: no longer used, but their historic exports (some can't be
     # downloaded again) stay importable, e.g. after rebuilding the database.
@@ -2340,12 +2360,7 @@ def get_average_invested_capital(db, user_id, holding_id, start_date, end_date, 
     weighted by the share of the period it stayed invested. Dividing a return by it
     instead of by the money in the holding today keeps a fund that most money has
     already left from showing an inflated %. None when the period or the capital is empty."""
-    start = datetime.strptime(start_date, '%Y-%m-%d')
-    end = datetime.strptime(end_date, '%Y-%m-%d')
-    period_days = (end - start).days
-    if period_days <= 0:
-        return None
-    capital = start_value
+    flows = []
     for row in db.execute(
         '''SELECT operation_type, amount, operation_date FROM investment_operations
            WHERE user_id = ? AND holding_id = ? AND operation_date >= ? AND operation_date <= ?
@@ -2353,11 +2368,58 @@ def get_average_invested_capital(db, user_id, holding_id, start_date, end_date, 
         (user_id, holding_id, start_date, end_date),
     ).fetchall():
         amount = Decimal(str(row['amount'] or 0))
-        if row['operation_type'] in ('sell', 'withdrawal'):
-            amount = -amount
-        days_invested = (end - datetime.strptime(row['operation_date'][:10], '%Y-%m-%d')).days
-        capital += amount * days_invested / period_days
+        flows.append((row['operation_date'], -amount if row['operation_type'] in ('sell', 'withdrawal') else amount))
+    return time_weighted_capital(start_value, flows, start_date, end_date)
+
+
+def time_weighted_capital(start_value, flows, start_date, end_date):
+    """start_value plus each (date, signed amount) flow weighted by the share of
+    [start_date, end_date] left after it; None for an empty period or capital."""
+    start = datetime.strptime(start_date, '%Y-%m-%d')
+    end = datetime.strptime(end_date, '%Y-%m-%d')
+    period_days = (end - start).days
+    if period_days <= 0:
+        return None
+    capital = start_value
+    for flow_date, amount in flows:
+        capital += amount * (end - datetime.strptime(flow_date[:10], '%Y-%m-%d')).days / period_days
     return capital if capital > 0 else None
+
+
+def get_average_account_balance(db, user_id, account_id, start_date, end_date):
+    """Average balance of a cash account between two dates (same weighting as
+    get_average_invested_capital): the balance before start_date plus every
+    transaction in the period, weighted by how long it stayed in the account."""
+    opening = db.execute('SELECT opening_balance FROM accounts WHERE id = ? AND user_id = ?',
+                         (account_id, user_id)).fetchone()
+    signed = "CASE transaction_type WHEN 'income' THEN amount WHEN 'expense' THEN -amount ELSE amount END"
+    before = db.execute(
+        f'SELECT COALESCE(SUM({signed}), 0) FROM transactions WHERE user_id = ? AND account_id = ? AND date < ?',
+        (user_id, account_id, start_date),
+    ).fetchone()[0]
+    flows = [
+        (row['date'], Decimal(str(row['amount'])))
+        for row in db.execute(
+            f'''SELECT date, {signed} AS amount FROM transactions
+                WHERE user_id = ? AND account_id = ? AND date >= ? AND date <= ?''',
+            (user_id, account_id, start_date, end_date),
+        ).fetchall()
+    ]
+    start_value = Decimal(str((opening['opening_balance'] if opening else 0) or 0)) + Decimal(str(before))
+    return time_weighted_capital(start_value, flows, start_date, end_date)
+
+
+def get_linked_cash_return_bases(db, user_id, account_id, year):
+    """(all-time, year-to-date) average balance of a linked cash account, from its
+    first transaction (or 1 January) until today."""
+    first = db.execute('SELECT MIN(date) FROM transactions WHERE user_id = ? AND account_id = ?',
+                       (user_id, account_id)).fetchone()[0]
+    if not first:
+        return None
+    today = datetime.now().strftime('%Y-%m-%d')
+    first = first[:10]
+    return (get_average_account_balance(db, user_id, account_id, first, today),
+            get_average_account_balance(db, user_id, account_id, max(first, f'{year}-01-01'), today))
 
 
 def get_total_value_return_bases(db, user_id, holding, year):
@@ -2521,7 +2583,9 @@ def build_investment_dashboard_data(db, user_id, base_currency):
         item['ytd_return_base'] = round(ytd_return_base, 2)
         item['ytd_return_pct'] = round(ytd_return_base / converted_cost * 100, 6) if converted_cost > 0 else None
         bases = None
-        if row['asset_class'] in TOTAL_VALUE_CLASSES and not linked:
+        if linked:
+            bases = get_linked_cash_return_bases(db, user_id, row['linked_account_id'], current_year)
+        elif row['asset_class'] in TOTAL_VALUE_CLASSES:
             bases = get_total_value_return_bases(db, user_id, row, current_year)
         if bases:
             # Money moves in and out of these all the time: measure the % against the
@@ -4332,6 +4396,22 @@ def parse_revolut_csv(csv_text):
         if (row.get('account_type') or '').strip().upper() == 'CREDIT'
     }
 
+    # Money-market fund pockets are SAVINGS_EXTERNAL, except older ones (the USD
+    # fund) that are still typed SAVINGS: those are told apart by the fund's name on
+    # their transfers. Where a currency has a SAVINGS_EXTERNAL pocket, its SAVINGS
+    # one is the vault that pocket replaced (whose balance the holding's opening
+    # deposit already carries), so it stays cash.
+    def pocket_type(row):
+        return (row.get('account_type') or '').strip().upper()
+
+    external_currencies = {normalize_currency(row.get('currency')) for row in completed_rows
+                           if pocket_type(row) == 'SAVINGS_EXTERNAL'}
+    savings_fund_pockets = {
+        (row.get('account_id') or '').strip() for row in completed_rows
+        if pocket_type(row) == 'SAVINGS' and normalize_currency(row.get('currency')) not in external_currencies
+        and any(name in (row.get('description') or '') for name in REVOLUT_FUND_POCKET_NAMES)
+    }
+
     rows = []
     investment_rows = []
     for row in completed_rows:
@@ -4395,13 +4475,18 @@ def parse_revolut_csv(csv_text):
         # A money-market fund pocket's leg: with investments on, it becomes a deposit
         # or withdrawal of that fund's holding, valued at the pocket's balance (which
         # includes the returns earned since its previous movement), instead of cash.
-        fund_pocket = (row.get('account_type') or '').strip().upper() == 'SAVINGS_EXTERNAL'
+        # A SAVINGS-typed fund pocket's balance column is no running balance (it
+        # repeats a deposit's amount and is 0 after a withdrawal): no valuation.
+        fund_pocket = pocket_type(row) == 'SAVINGS_EXTERNAL' or (
+            pocket_type(row) == 'SAVINGS' and (row.get('account_id') or '').strip() in savings_fund_pockets)
         if fund_pocket:
-            try:
-                balance = (Decimal((row.get('balance') or '').strip() or '0') / 100).quantize(Decimal('0.01'))
-            except InvalidOperation:
-                balance = None
-            if balance is not None and amount:
+            balance = None
+            if pocket_type(row) == 'SAVINGS_EXTERNAL':
+                try:
+                    balance = (Decimal((row.get('balance') or '').strip() or '0') / 100).quantize(Decimal('0.01'))
+                except InvalidOperation:
+                    fund_pocket = False
+            if fund_pocket and amount:
                 investment_rows.append({
                     'id_transaction': f'rev_{leg_id}',
                     'date': date,
@@ -4661,10 +4746,12 @@ def open_banking_id(id_prefix, account_key, bank_id):
     return f'{id_prefix}_{account_hash}_{bank_id}'
 
 
-def parse_open_banking_csv(csv_text, id_prefix):
+def parse_open_banking_csv(csv_text, id_prefix, key_by_currency=False):
     """Parse a CSV written by the Sync page from Enable Banking data
     (sync_connectors.OPEN_BANKING_CSV_FIELDS). One file may hold several bank
-    accounts: 'account_key' (the IBAN) picks the app account per row."""
+    accounts: 'account_key' (the IBAN) picks the app account per row; with
+    key_by_currency, the IBAN plus the currency (Revolut's currency accounts share
+    one IBAN, and the two legs of an exchange one entry reference)."""
     reader = csv.DictReader(io.StringIO(csv_text))
     rows = []
     skipped = defaultdict(int)
@@ -4682,6 +4769,8 @@ def parse_open_banking_csv(csv_text, id_prefix):
             continue
 
         account_key = (row.get('account_key') or '').strip().upper()
+        if key_by_currency:
+            account_key = open_banking_currency_key(account_key, row.get('currency'))
         description = (row.get('description') or '').strip()
         payee = (row.get('payee') or '').strip()
         bank_id = (row.get('id') or '').strip()
@@ -4720,6 +4809,33 @@ def parse_open_banking_csv(csv_text, id_prefix):
         })
 
     return {'rows': rows, 'investment_rows': [], 'skipped': dict(skipped)}
+
+
+def open_banking_currency_key(account_key, currency):
+    return f'{account_key} {normalize_currency(currency)}'
+
+
+def parse_revolut_bank_csv(csv_text):
+    """Revolut's Enable Banking feed: the current accounts only. A transfer to or
+    from the money-market fund (named after it) stays cash, typed transfer by the
+    source's patterns, and also becomes a fund deposit or withdrawal, without a
+    balance (the wallet cURL sync brings the fund's value)."""
+    parsed = parse_open_banking_csv(csv_text, 'rvb', key_by_currency=True)
+    for row in parsed['rows']:
+        text = f"{row['description']} {row['payee']}"
+        if row['amount'] and any(name in text for name in REVOLUT_FUND_POCKET_NAMES):
+            parsed['investment_rows'].append({
+                'id_transaction': f"{row['id_transaction']}_fund",
+                'date': row['date'],
+                'datetime': row['date'],
+                # Money leaving the current account goes into the fund.
+                'operation': 'DEPOSIT' if row['amount'] < 0 else 'WITHDRAWAL',
+                'amount': abs(row['amount']),
+                'balance': None,
+                'currency': row['currency'],
+                'name': REVOLUT_FUND_HOLDING_NAME.format(currency=row['currency']),
+            })
+    return parsed
 
 
 def load_xlsx_worksheet(path):
@@ -5290,6 +5406,7 @@ BANK_IMPORT_PARSERS = {
     'myinvestor': parse_myinvestor_csv,
     'bankinter': lambda csv_text: parse_open_banking_csv(csv_text, 'bki'),
     'ing': lambda csv_text: parse_open_banking_csv(csv_text, 'ing'),
+    'revolut_bank': parse_revolut_bank_csv,
 }
 
 
@@ -5382,6 +5499,50 @@ def load_bank_source_rows(source):
     }
 
 
+REVOLUT_WALLET_ID_FILTER = "id_transaction LIKE 'rev\\_%' ESCAPE '\\'"
+
+
+def revolut_wallet_last_date(db, user_id, account_ids):
+    """Newest row the wallet cURL sync booked in these accounts (None if none)."""
+    ids = [int(account_id) for account_id in account_ids if str(account_id or '').strip()]
+    if not ids:
+        return None
+    return db.execute(
+        f'''SELECT MAX(date) FROM transactions
+            WHERE user_id = ? AND account_id IN ({','.join('?' for _ in ids)}) AND {REVOLUT_WALLET_ID_FILTER}''',
+        (user_id, *ids),
+    ).fetchone()[0]
+
+
+def revolut_bank_feed_from(db, user_id):
+    """Cut-over date from which the Revolut bank feed (not the wallet cURL) books
+    Revolut's cash; None until the feed is connected and has imported once."""
+    if not get_user_setting(db, user_id, 'enable_banking.revolut_bank', None):
+        return None
+    settings = get_user_setting(db, user_id, 'bank_import.revolut_bank', None) or {}
+    return (settings.get('from_date') or '').strip() or None
+
+
+def drop_rows_booked_by_wallet_sync(db, user_id, rows, day):
+    """Bank-feed rows of the cut-over day minus those the wallet sync already
+    booked there: one for one, matched by account and signed amount."""
+    signed = "CASE transaction_type WHEN 'income' THEN amount WHEN 'expense' THEN -amount ELSE amount END"
+    booked = defaultdict(int)
+    for row in db.execute(
+        f'SELECT account_id, {signed} AS amount FROM transactions WHERE user_id = ? AND date = ? AND {REVOLUT_WALLET_ID_FILTER}',
+        (user_id, day),
+    ).fetchall():
+        booked[(row['account_id'], Decimal(str(row['amount'])).quantize(DECIMAL_MONEY_PLACES))] += 1
+    kept = []
+    for row in rows:
+        key = (row['account_id'], Decimal(str(row['amount'])).quantize(DECIMAL_MONEY_PLACES))
+        if row['date'] == day and booked[key] > 0:
+            booked[key] -= 1
+            continue
+        kept.append(row)
+    return kept
+
+
 def build_bank_import_plan(db, user_id, source, settings):
     """Load all source files, apply settings, and return everything the preview
     shows and the confirm step executes (single shared code path)."""
@@ -5394,6 +5555,13 @@ def build_bank_import_plan(db, user_id, source, settings):
 
     from_date = (settings.get('from_date') or '').strip()
     currency_accounts = settings.get('currency_accounts') or {}
+    if source == 'revolut_bank' and not from_date:
+        # First import: take over from the wallet cURL sync on its newest day.
+        from_date = revolut_wallet_last_date(db, user_id, currency_accounts.values()) or ''
+        if from_date:
+            settings['from_date'] = from_date
+    bank_feed_from = revolut_bank_feed_from(db, user_id) if source == 'revolut' else None
+    skipped_bank_feed = 0
     enabled_currencies = set(settings.get('enabled_currencies') or [])
     transfer_patterns = [
         pattern.lower() for pattern in (settings.get('transfer_patterns') or []) if pattern
@@ -5413,6 +5581,10 @@ def build_bank_import_plan(db, user_id, source, settings):
     for row in data['rows']:
         if funds_to_holdings and row.get('fund_pocket'):
             fund_rows_moved += 1
+            continue
+        if bank_feed_from and row['date'] >= bank_feed_from and not row.get('fund_pocket'):
+            # The bank feed brings Revolut's cash from its cut-over date.
+            skipped_bank_feed += 1
             continue
         # User-configured patterns (e.g. the Iberia Cards bill debit) force
         # transfer type so the same money isn't counted as expense twice.
@@ -5479,6 +5651,12 @@ def build_bank_import_plan(db, user_id, source, settings):
             prepared_row['category_text'] = config['default_category']
         prepared.append(prepared_row)
 
+    if source == 'revolut_bank' and from_date:
+        # On the cut-over day the wallet sync may have booked some rows already.
+        before = len(prepared)
+        prepared = drop_rows_booked_by_wallet_sync(db, user_id, prepared, from_date)
+        skipped_bank_feed = before - len(prepared)
+
     # Count old-script imports (raw Revolut id) that the confirm step will
     # migrate in place to the new legId-based ids.
     legacy_matches = 0
@@ -5527,7 +5705,7 @@ def build_bank_import_plan(db, user_id, source, settings):
         }
         new_rows = [row for row in investment_rows if row['id_transaction'] not in existing_ops]
         investment_account = accounts.get(investment_account_id)
-        if source == 'revolut':
+        if source in ('revolut', 'revolut_bank'):
             existing_names = {
                 row['asset_name'] for row in db.execute(
                     'SELECT asset_name FROM investment_holdings WHERE user_id = ? AND account_id = ?',
@@ -5561,6 +5739,7 @@ def build_bank_import_plan(db, user_id, source, settings):
         'rows': prepared,
         'skipped_unmapped': skipped_unmapped,
         'skipped_before_date': skipped_before_date,
+        'skipped_bank_feed': skipped_bank_feed,
         'pattern_transfers': pattern_transfers,
         'legacy_matches': legacy_matches,
         'investment_plan': investment_plan,
@@ -5705,22 +5884,46 @@ def import_revolut_fund_ops(db, user_id, investment_account_id, fund_rows):
                 (holding['id'], user_id),
             )
         first = rows[0]
-        opening = first['balance'] - (first['amount'] if first['operation'] == 'DEPOSIT' else -first['amount'])
+        opening = Decimal(0)
+        if first['balance'] is not None:
+            opening = first['balance'] - (first['amount'] if first['operation'] == 'DEPOSIT' else -first['amount'])
         opening_id = f"{first['id_transaction']}_opening"
         if not has_history and opening > 0 and opening_id not in existing_ops:
             book(opening_id, 'deposit', opening, first['date'], 'Revolut fund balance before its first exported movement')
             created += 1
 
+        claimed = set()
+
+        def booked_by_other_feed(row, holding=holding, claimed=claimed):
+            """The same move already booked by the other Revolut feed (wallet cURL
+            'rev_' or bank feed 'rvb_'): same holding, type and amount within 3 days,
+            each booked move matching one row at most."""
+            own_prefix = row['id_transaction'][:4]
+            for match in db.execute(
+                '''SELECT id FROM investment_operations
+                   WHERE user_id = ? AND holding_id = ? AND operation_type = ? AND ABS(amount - ?) < 0.005
+                     AND ABS(julianday(operation_date) - julianday(?)) <= 3
+                     AND substr(id_transaction, 1, 4) IN ('rev_', 'rvb_') AND substr(id_transaction, 1, 4) != ?
+                     AND id_transaction NOT LIKE '%_opening'
+                   ORDER BY ABS(julianday(operation_date) - julianday(?)), id''',
+                (user_id, holding['id'], 'deposit' if row['operation'] == 'DEPOSIT' else 'withdrawal',
+                 float(row['amount']), row['date'], own_prefix, row['date']),
+            ).fetchall():
+                if match['id'] not in claimed:
+                    claimed.add(match['id'])
+                    return True
+            return False
+
         last_of_day = {row['date']: row['id_transaction'] for row in rows}
         for row in rows:
-            if row['id_transaction'] in existing_ops:
+            if row['id_transaction'] in existing_ops or booked_by_other_feed(row):
                 skipped += 1
             else:
                 book(row['id_transaction'], 'deposit' if row['operation'] == 'DEPOSIT' else 'withdrawal',
                      row['amount'], row['date'], 'Revolut money-market fund')
                 created += 1
-            # A day's balance is booked after its last movement.
-            if last_of_day[row['date']] == row['id_transaction'] and not db.execute(
+            # A day's balance is booked after its last movement (when there is one).
+            if row['balance'] is not None and last_of_day[row['date']] == row['id_transaction'] and not db.execute(
                 'SELECT 1 FROM investment_valuations WHERE user_id = ? AND holding_id = ? AND valuation_date = ?',
                 (user_id, holding['id'], row['date']),
             ).fetchone():
@@ -6172,13 +6375,14 @@ def run_bank_import(db, user_id, source, settings):
     imported, updated, migrated, errors = upsert_bank_transactions(db, user_id, plan['rows'])
 
     ops_created = ops_skipped = holdings_created = ops_unapplied = 0
-    if plan['investment_plan'] and source == 'revolut':
+    if plan['investment_plan'] and source in ('revolut', 'revolut_bank'):
         ops_created, ops_skipped, holdings_created = import_revolut_fund_ops(
             db, user_id, plan['investment_plan']['account_id'], plan['investment_plan']['rows']
         )
         # Fund-pocket legs imported as cash before investments were on are now the
-        # holding's deposits and withdrawals: they leave the cash account.
-        fund_ids = [row['id_transaction'] for row in plan['investment_plan']['rows']]
+        # holding's deposits and withdrawals: they leave the cash account. (The bank
+        # feed's fund transfers are current-account legs: they stay.)
+        fund_ids = [row['id_transaction'] for row in plan['investment_plan']['rows']] if source == 'revolut' else []
         mapped = list((settings.get('currency_accounts') or {}).values())
         for start in range(0, len(fund_ids) if mapped else 0, 500):
             chunk = fund_ids[start:start + 500]
@@ -6639,8 +6843,11 @@ def sync_open_banking(db, user_id, source):
             transactions = client.fetch_transactions(account['uid'], datetime.now().date() - timedelta(days=89))
         rows.extend(sync_connectors.open_banking_transactions_to_rows(account, transactions))
         balance = client.fetch_balance(account['uid'])
+        account_key = sync_connectors.open_banking_account_key(account)
+        if config['open_banking'].get('key_by_currency'):
+            account_key = open_banking_currency_key(account_key, account['currency'])
         balances.append({
-            'account_key': sync_connectors.open_banking_account_key(account),
+            'account_key': account_key,
             'amount': balance.get('amount'),
             'currency': balance.get('currency') or account['currency'],
         })
@@ -6853,6 +7060,15 @@ def complete_bank_connection(code, state):
     except Exception as exc:
         flash(sync_error_message(label, exc), 'danger')
         return redirect(url_for('sync_page'))
+    if not consent.get('accounts'):
+        # Not kept: a consent without accounts has nothing to sync.
+        flash(
+            f'{label}: the bank shared no accounts. In restricted mode Enable Banking only returns '
+            'the accounts linked to your application in its Control Panel: link them there, then '
+            'click Connect again (and pick every account if the bank asks).',
+            'warning',
+        )
+        return redirect(url_for('sync_page'))
     db = get_db()
     set_user_setting(db, current_user.id, f'enable_banking.{source}', consent)
     db.commit()
@@ -6996,7 +7212,8 @@ def unattended_sync_steps(db, user_id):
     if get_user_setting(db, user_id, 'bank_import.trade_republic', None):
         steps.append(('trade_republic', 'Trade Republic', lambda: sync_trade_republic(db, user_id)))
     for source, config in BANK_IMPORT_SOURCES.items():
-        if config.get('open_banking') and get_user_setting(db, user_id, f'enable_banking.{source}', None):
+        consent = get_user_setting(db, user_id, f'enable_banking.{source}', None) if config.get('open_banking') else None
+        if consent and consent.get('accounts'):
             steps.append((source, config['label'], lambda source=source: sync_open_banking(db, user_id, source)))
     return steps
 

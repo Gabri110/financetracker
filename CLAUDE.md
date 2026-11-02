@@ -91,8 +91,11 @@ folders) on the `/data` volume.
   aren't exported, only the repayment pair into the `CREDIT` pocket: the current-account
   leg is booked as an expense (`REVOLUT_CREDIT_REPAYMENT_TEXT`) and the card leg is skipped.
   With "create investments" on, the money-market fund pocket (`SAVINGS_EXTERNAL`) goes to a
-  Money Market Fund holding instead (see Investments). The USD/GBP funds aren't exported at
-  all: their holdings are valued by hand.
+  Money Market Fund holding instead (see Investments). The USD/GBP funds aren't in the wallet
+  export: a cURL copied from a fund's own "See all" page (`internalPocketId`) syncs it. The USD
+  fund is an older pocket typed `SAVINGS`, recognised by the fund's name on its transfers
+  (`REVOLUT_FUND_POCKET_NAMES`, only where the currency has no `SAVINGS_EXTERNAL` pocket); its
+  balance column is no running balance, so it gets no valuations (value it by hand).
 
 ### Investments
 - Tables: `investment_holdings`, `investment_operations`, `investment_snapshots`,
@@ -111,7 +114,8 @@ folders) on the `/data` volume.
   on the average money invested (`get_average_invested_capital`, Modified Dietz), not today's balance.
 - A holding with `linked_account_id` mirrors a cash account (e.g. a 3% current account): its
   value is that account's balance and its return the income in `linked_category_id`
-  (`get_linked_cash_components`), plus its own dividend operations.
+  (`get_linked_cash_components`), plus its own dividend operations. Its % is on the account's
+  average balance since its first transaction (`get_average_account_balance`).
 - See `ROADMAP.md` for known gaps (transfers, refunds, Mintos withdrawals).
 
 ### Bank import & Sync page
@@ -119,7 +123,14 @@ folders) on the `/data` volume.
   `DATA_DIR/raw/<source>/` (gitignored), dedup by `id_transaction`. Sources marked `archived`
   (B100, Iberia Cards, MyInvestor) are no longer used but kept to re-import historic exports.
 - `/sync` (`sync_connectors.py`, the only module besides `app.py`): Revolut (pasted cURL of the
-  web app's API), Trade Republic (`pytr`), Bankinter/ING (Enable Banking PSD2). Connectors
+  web app's API), Trade Republic (`pytr`), Bankinter/ING/Revolut (Enable Banking PSD2).
+  Revolut has two feeds: `revolut_bank` (Enable Banking, current accounts, ids `rvb_`; its currency
+  accounts share one IBAN, so they map by "IBAN CUR", `key_by_currency`) books the
+  cash from its from-date, which its first import sets to the wallet sync's newest day
+  (`revolut_wallet_last_date`; that day's rows already booked are dropped one for one); from then
+  the wallet cURL (`revolut`, ids `rev_`) skips cash rows and only adds the fund pockets. Fund
+  transfers in the bank feed become fund ops too (`parse_revolut_bank_csv`); a move booked by
+  both feeds (same holding, type, amount, ±3 days) is booked once (`import_revolut_fund_ops`). Connectors
   write a CSV in the parser's format into the source folder, then `run_bank_import` runs
   with the settings saved by the last manual import. A TR fund switch
   (`INTERNAL_MUTUAL_FUND_SWITCH`, no cash, no ISIN) becomes `SWITCH_OUT`/`SWITCH_IN` rows

@@ -1041,3 +1041,184 @@ def test_auto_sync_never_runs_in_debug_mode(client, unattended_runs, monkeypatch
 
 def test_auto_sync_needs_a_connected_source(client):
     assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
+
+
+def revolut_usd_fund_csv(with_external_pocket=False):
+    """An older USD fund pocket typed SAVINGS: 1000 in, 300 out. Its balance column
+    just repeats a deposit and reads 0 after a withdrawal."""
+    savings = {'id': 'vault', 'type': 'SAVINGS'}
+    current = {'id': 'cur', 'type': 'CURRENT'}
+    transactions = [
+        revolut_tx('in-c', -100000, 2, id='mv-1', type='TRANSFER', currency='USD', balance=0, account=current,
+                   description='To Fondos Monetarios Flexibles'),
+        revolut_tx('in-v', 100000, 2, id='mv-1', type='TRANSFER', currency='USD', balance=100000, account=savings,
+                   description='To Fondos Monetarios Flexibles'),
+        revolut_tx('out-v', -30000, 5, id='mv-2', type='TRANSFER', currency='USD', balance=0, account=savings,
+                   description='From Fondos Monetarios Flexibles'),
+        revolut_tx('out-c', 30000, 5, id='mv-2', type='TRANSFER', currency='USD', balance=30000, account=current,
+                   description='From Fondos Monetarios Flexibles'),
+    ]
+    if with_external_pocket:
+        transactions.append(revolut_tx('ext', 5000, 6, id='mv-3', type='TRANSFER', currency='USD', balance=5000,
+                                       account={'id': 'fund', 'type': 'SAVINGS_EXTERNAL'},
+                                       description='To Fondos Monetarios Flexibles'))
+    text, _ = sync_connectors.revolut_transactions_to_csv(transactions, {})
+    return text
+
+
+def test_a_savings_typed_revolut_fund_pocket_imports_as_the_fund_without_valuations(db, user_id):
+    write_source_file('revolut', '2026_03_06_sync.csv', revolut_usd_fund_csv())
+    cash_id = make_account(db, user_id, 'Revolut USD', currency='USD')
+    funds_id = make_investment_account(db, user_id, 'Funds')
+    result = import_with_settings(db, user_id, 'revolut', {
+        'currency_accounts': {'USD': cash_id}, 'enabled_currencies': ['USD'],
+        'create_investments': True, 'investment_account_id': funds_id,
+    })
+    assert (result['ops_created'], result['holdings_created']) == (2, 1)
+    # Only the current-account legs stay cash.
+    assert [row[0] for row in transaction_rows(db)] == ['rev_in-c', 'rev_out-c']
+    holding = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Fondos Monetarios Flexibles USD'"
+                         ).fetchone()
+    assert (holding['avg_cost'], holding['current_price']) == (700, 700)
+    assert db.execute('SELECT COUNT(*) FROM investment_valuations').fetchone()[0] == 0
+
+
+def test_a_savings_vault_stays_cash_next_to_a_savings_external_fund(db, user_id):
+    parsed = ft.parse_revolut_csv(revolut_usd_fund_csv(with_external_pocket=True))
+    assert [row['id_transaction'] for row in parsed['investment_rows']] == ['rev_ext']
+
+
+# --- Revolut bank feed (Enable Banking) ----------------------------------------
+
+def revolut_bank_csv(*transactions):
+    return open_banking_csv((eb_account('uid-a', IBAN_A), list(transactions)))
+
+
+def fund_transfer(ref, amount, indicator, day, text):
+    return eb_transaction(ref, amount, indicator, booking_date=f'2026-03-{day:02d}', remittance_information=[text])
+
+
+def revolut_bank_settings(cash_id, funds_id=None):
+    settings = {
+        'currency_accounts': {f'{IBAN_A} EUR': cash_id}, 'enabled_currencies': [f'{IBAN_A} EUR'],
+        'transfer_patterns': list(ft.BANK_IMPORT_SOURCES['revolut_bank']['default_transfer_patterns']),
+    }
+    if funds_id:
+        settings.update(create_investments=True, investment_account_id=funds_id)
+    return settings
+
+
+def test_revolut_bank_feed_books_fund_transfers_as_fund_moves(db, user_id):
+    write_source_file('revolut_bank', '2026_03_10_api.csv', revolut_bank_csv(
+        fund_transfer('t1', '25.00', 'DBIT', 2, 'Coffee shop'),
+        fund_transfer('t2', '100.00', 'DBIT', 3, 'To Fondos Monetarios Flexibles'),
+        fund_transfer('t3', '40.00', 'CRDT', 4, 'From Fondos Monetarios Flexibles'),
+    ))
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    funds_id = make_investment_account(db, user_id, 'Funds')
+    result = import_with_settings(db, user_id, 'revolut_bank', revolut_bank_settings(cash_id, funds_id))
+
+    assert (result['imported'], result['ops_created'], result['holdings_created']) == (3, 2, 1)
+    assert sorted((row[2], row[3]) for row in transaction_rows(db)) == [
+        ('expense', 25.0), ('transfer', -100.0), ('transfer', 40.0)]
+    holding = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Fondos Monetarios Flexibles EUR'"
+                         ).fetchone()
+    assert (holding['avg_cost'], holding['current_price']) == (60, 60)
+
+
+def test_revolut_bank_feed_takes_over_from_the_wallet_sync_on_its_newest_day(db, user_id):
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    wallet_settings = {'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR']}
+    write_source_file('revolut', '2026_03_05_sync.csv', sync_connectors.revolut_transactions_to_csv(
+        [revolut_tx('l1', -350, 2), revolut_tx('l2', -1000, 5)], {})[0])
+    import_with_settings(db, user_id, 'revolut', dict(wallet_settings))
+    save_setting(db, user_id, 'enable_banking.revolut_bank', CONSENT)
+
+    write_source_file('revolut_bank', '2026_03_07_api.csv', revolut_bank_csv(
+        fund_transfer('b0', '1.00', 'DBIT', 1, 'Before the cut-over'),
+        fund_transfer('b1', '10.00', 'DBIT', 5, 'Shop l2'),  # the wallet sync booked it
+        fund_transfer('b2', '7.00', 'DBIT', 5, 'Later that day'),
+        fund_transfer('b3', '2.00', 'DBIT', 6, 'Next day'),
+    ))
+    settings = revolut_bank_settings(cash_id)
+    import_with_settings(db, user_id, 'revolut_bank', settings)
+    assert setting(db, user_id, 'bank_import.revolut_bank')['from_date'] == '2026-03-05'
+    rows = transaction_rows(db)
+    assert [row[0][:4] for row in rows].count('rvb_') == 2
+    assert sorted(row[3] for row in rows) == [2.0, 3.5, 7.0, 10.0]
+
+    # A later wallet sync no longer books cash from the cut-over on.
+    write_source_file('revolut', '2026_03_07_sync.csv', sync_connectors.revolut_transactions_to_csv(
+        [revolut_tx('l3', -200, 6)], {})[0])
+    import_with_settings(db, user_id, 'revolut', dict(wallet_settings))
+    assert len(transaction_rows(db)) == 4
+
+
+def test_a_fund_move_from_both_revolut_feeds_is_booked_once(db, user_id):
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    funds_id = make_investment_account(db, user_id, 'Funds')
+    write_source_file('revolut', '2026_03_06_sync.csv', revolut_fund_csv())
+    import_with_settings(db, user_id, 'revolut', {
+        'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR'],
+        'create_investments': True, 'investment_account_id': funds_id,
+    })
+    save_setting(db, user_id, 'enable_banking.revolut_bank', CONSENT)
+
+    # The bank feed starts on the wallet sync's newest day (the 5th): its 500 into
+    # the fund was booked from the pocket already; the 30 on the 8th is new.
+    write_source_file('revolut_bank', '2026_03_09_api.csv', revolut_bank_csv(
+        fund_transfer('f1', '90.00', 'CRDT', 2, 'From Fondos Monetarios Flexibles'),
+        fund_transfer('f2', '500.00', 'DBIT', 5, 'To Fondos Monetarios Flexibles'),
+        fund_transfer('f3', '30.00', 'DBIT', 8, 'To Fondos Monetarios Flexibles'),
+    ))
+    result = import_with_settings(db, user_id, 'revolut_bank', revolut_bank_settings(cash_id, funds_id))
+    assert (result['ops_created'], result['ops_skipped']) == (1, 1)
+
+    # The next wallet sync brings the pocket's leg of that 30 (a day later) and its
+    # balance: the move isn't booked again, the value is.
+    fund = {'id': 'fund', 'type': 'SAVINGS_EXTERNAL'}
+    write_source_file('revolut', '2026_03_10_sync.csv', sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('in2-f', 3000, 9, id='mv-3', type='TRANSFER', balance=244200, account=fund,
+                   description='To Fondos Monetarios Flexibles', category='transfers'),
+    ], {})[0])
+    import_with_settings(db, user_id, 'revolut', {
+        'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR'],
+        'create_investments': True, 'investment_account_id': funds_id,
+    })
+    ops = [(row['operation_type'], row['amount']) for row in db.execute(
+        'SELECT * FROM investment_operations ORDER BY operation_date, id')]
+    assert ops == [('deposit', 2000.0), ('withdrawal', 90.0), ('deposit', 500.0), ('deposit', 30.0)]
+    holding = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Fondos Monetarios Flexibles EUR'"
+                         ).fetchone()
+    assert (holding['avg_cost'], holding['current_price']) == (2440, 2442)
+
+
+def test_a_bank_connection_without_accounts_is_not_kept(client, db, user_id, enable_banking, monkeypatch):
+    # Restricted mode: the bank's accounts weren't linked to the app in the Control Panel.
+    monkeypatch.setattr(enable_banking, 'create_session', lambda code: {**CONSENT, 'accounts': []})
+    client.post('/sync/bank/revolut_bank/connect')
+    [authorization] = enable_banking.authorizations
+    assert authorization['aspsp'] == {'name': 'Revolut', 'country': 'ES'}
+
+    page = page_text(client.get(f"/sync/callback?code=good-code&state={authorization['state']}", follow_redirects=True))
+    assert 'Revolut (bank feed): the bank shared no accounts' in page
+    assert setting(db, user_id, 'enable_banking.revolut_bank') is None
+
+
+def test_revolut_bank_feed_tells_currency_accounts_with_one_iban_apart(db, user_id):
+    # Every Revolut currency account has the same IBAN, and both legs of an
+    # exchange the same entry reference.
+    gbp_account = {'uid': 'uid-g', 'iban': IBAN_A, 'currency': 'GBP'}
+    exchange_gbp = eb_transaction('x1', '86.00', 'CRDT', booking_date='2026-03-02')
+    exchange_gbp['transaction_amount']['currency'] = 'GBP'
+    write_source_file('revolut_bank', '2026_03_10_api.csv', open_banking_csv(
+        (eb_account('uid-a', IBAN_A), [eb_transaction('x1', '100.00', 'DBIT', booking_date='2026-03-02')]),
+        (gbp_account, [exchange_gbp]),
+    ))
+    eur_id = make_account(db, user_id, 'Revolut EUR')
+    gbp_id = make_account(db, user_id, 'Revolut GBP', currency='GBP')
+    import_with_settings(db, user_id, 'revolut_bank', {
+        'currency_accounts': {f'{IBAN_A} EUR': eur_id, f'{IBAN_A} GBP': gbp_id},
+        'enabled_currencies': [f'{IBAN_A} EUR', f'{IBAN_A} GBP'],
+    })
+    assert sorted((row[1], row[3]) for row in transaction_rows(db)) == [(eur_id, 100.0), (gbp_id, 86.0)]

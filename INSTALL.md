@@ -42,7 +42,7 @@ All optional; a `.env` file in the project root is loaded automatically.
 | `DATA_DIR` | `data` | Folder holding the `raw/<bank>/` statement drop folders. |
 | `REGISTRATION_ENABLED` | `false` | `true` keeps registration open after the first user exists. |
 | `FLASK_DEBUG` | off | `1` enables the Flask debugger when running `python app.py`. Never on a reachable host. |
-| `ENABLE_BANKING_APP_ID` | — | Enable Banking application id (Sync page, Bankinter/ING). |
+| `ENABLE_BANKING_APP_ID` | — | Enable Banking application id (Sync page, Bankinter/ING/Revolut). |
 | `ENABLE_BANKING_KEY_PATH` | — | Path to that application's private key `.pem` (keep it outside the repository). |
 | `ENABLE_BANKING_REDIRECT_URL` | `http://localhost:8000/sync/callback` | Redirect URL registered in Enable Banking. |
 
@@ -77,6 +77,12 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
      e.g. `ENABLE_BANKING_KEY_PATH=C:\keys\eb.pem`, then restart the app.
   5. On the Sync page click **Connect**, log in at the bank, then **Fetch**. Consent lasts up to
      180 days; the page warns two weeks before it expires.
+- **Revolut (bank feed)** — Revolut's current accounts through Enable Banking, set up like
+  Bankinter/ING (link your Revolut accounts in the Control Panel too), so they sync unattended.
+  Its first import starts on the wallet sync's newest day (its "from date"); from then on the
+  pasted cURL only adds the money-market fund pockets (their movements and values). Transfers to
+  and from the fund in the bank feed become fund deposits/withdrawals at once; when the wallet
+  sync later brings the same move from the pocket, it isn't booked twice.
 - **Edenred, Mintos** — no API: upload the export on the Sync page.
 
 ## Keeping your bank access safe

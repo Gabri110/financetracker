@@ -68,10 +68,10 @@
                         <div class="row g-2 align-items-center mb-2">
                             <div class="col-auto">
                                 <div class="form-check">
-                                    <input class="form-check-input" type="checkbox" id="enabled_{{ currency }}" name="enabled_{{ currency }}"
+                                    <input class="form-check-input" type="checkbox" id="enabled_{{ source_key }}_{{ loop.index }}" name="enabled_{{ currency }}"
                                            {% if (settings.enabled_currencies and currency in settings.enabled_currencies)
                                                  or (not settings.enabled_currencies and not settings.currency_accounts) %}checked{% endif %}>
-                                    <label class="form-check-label" for="enabled_{{ currency }}">
+                                    <label class="form-check-label" for="enabled_{{ source_key }}_{{ loop.index }}">
                                         <strong>{{ currency }}</strong> <span class="text-muted small">({{ entry.count }} rows)</span>
                                     </label>
                                 </div>
@@ -208,6 +208,10 @@
                     {% endfor %}
                     {% if preview.skipped_before_date %}
                     <li>{{ preview.skipped_before_date }} rows skipped (before from-date)</li>
+                    {% endif %}
+                    {% if preview.skipped_bank_feed %}
+                    <li>{{ preview.skipped_bank_feed }} rows skipped (Revolut's cash comes from the
+                        {% if preview_source == 'revolut' %}bank feed{% else %}wallet sync{% endif %} there)</li>
                     {% endif %}
                     {% if preview.pattern_transfers %}
                     <li>{{ preview.pattern_transfers }} rows marked as transfer by your patterns</li>
