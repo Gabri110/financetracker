@@ -79,6 +79,29 @@
                         </select>
                     </div>
 
+                    <div class="row">
+                        <div class="col-md-6 mb-4">
+                            <label for="linked_account_id" class="form-label">Linked cash account</label>
+                            <select class="form-select" id="linked_account_id" name="linked_account_id">
+                                <option value="">None</option>
+                                {% for account in cash_accounts %}
+                                <option value="{{ account.id }}" {% if holding and holding.linked_account_id == account.id %}selected{% endif %}>{{ account.name }} ({{ account.currency }})</option>
+                                {% endfor %}
+                            </select>
+                            <div class="form-text">For an interest-paying account: the holding's value follows the account's balance.</div>
+                        </div>
+                        <div class="col-md-6 mb-4">
+                            <label for="linked_category_id" class="form-label">Interest category</label>
+                            <select class="form-select" id="linked_category_id" name="linked_category_id">
+                                <option value="">None</option>
+                                {% for category in income_categories %}
+                                <option value="{{ category.id }}" {% if holding and holding.linked_category_id == category.id %}selected{% endif %}>{{ category.icon }} {{ category.name }}</option>
+                                {% endfor %}
+                            </select>
+                            <div class="form-text">Income in this category on the linked account counts as the holding's return.</div>
+                        </div>
+                    </div>
+
                     <div class="d-flex justify-content-between">
                         <a href="{{ url_for('investments') }}" class="btn btn-outline-secondary">
                             <i class="bi bi-arrow-left"></i> Cancel
@@ -119,7 +142,7 @@
 
     function syncIdentifierMode(selectedClass) {
         const isIf = selectedClass === 'IF';
-        const isMintos = selectedClass === 'Mintos Lending';
+        const isMintos = selectedClass === 'Mintos Lending' || selectedClass === 'Money Market Fund';
 
         if (isIf) {
             tickerWrapper.classList.add('d-none');
@@ -144,14 +167,14 @@
     }
 
     function syncMintosMode() {
-        const isMintos = assetClass.value === 'Mintos Lending';
+        const isMintos = assetClass.value === 'Mintos Lending' || assetClass.value === 'Money Market Fund';
         syncIdentifierMode(assetClass.value);
         if (isMintos) {
             quantityInput.value = '1';
             quantityInput.readOnly = true;
             quantityInput.classList.add('bg-light');
             quantityLabel.textContent = 'Units (fixed)';
-            quantityHelp.textContent = 'Mintos is treated as account money. Units stay fixed at 1.';
+            quantityHelp.textContent = 'Held as one total value. Units stay fixed at 1.';
             avgCostLabel.textContent = 'Money Invested *';
             currentPriceLabel.textContent = 'Current Account Value *';
             return;

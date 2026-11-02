@@ -87,6 +87,12 @@ folders) on the `/data` volume.
   `id_transaction` (manual rows get `manual_<random>` from a trigger).
 - Category matching for imports: `match_import_category` (rules via `load_category_rules` +
   `auto_categorize_transaction`, then a loose name match).
+- Revolut merges every pocket of a currency into one account. Its credit card's purchases
+  aren't exported, only the repayment pair into the `CREDIT` pocket: the current-account
+  leg is booked as an expense (`REVOLUT_CREDIT_REPAYMENT_TEXT`) and the card leg is skipped.
+  With "create investments" on, the money-market fund pocket (`SAVINGS_EXTERNAL`) goes to a
+  Money Market Fund holding instead (see Investments). The USD/GBP funds aren't exported at
+  all: their holdings are valued by hand.
 
 ### Investments
 - Tables: `investment_holdings`, `investment_operations`, `investment_snapshots`,
@@ -97,6 +103,13 @@ folders) on the `/data` volume.
   the return lives in the value itself â€” never also write a 'dividend' operation for it.
   Evolution baselines come from `get_holding_base_value` (last valuation + contributions
   since). Trades only overwrite `current_price` via `trade_price_or_current`.
+- `TOTAL_VALUE_CLASSES` (Mintos Lending, Money Market Fund) hold one total value: quantity 1,
+  `avg_cost` = money put in, `current_price` = value. `deposit`/`withdrawal` operations go
+  through `apply_total_value_flow`; evolutions set the value. Revolut's money-market fund
+  pockets import this way (`import_revolut_fund_ops`, valued at the pocket's running balance).
+- A holding with `linked_account_id` mirrors a cash account (e.g. a 3% current account): its
+  value is that account's balance and its return the income in `linked_category_id`
+  (`get_linked_cash_components`), plus its own dividend operations.
 - See `ROADMAP.md` for known gaps (transfers, refunds, Mintos withdrawals).
 
 ### Bank import & Sync page

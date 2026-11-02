@@ -271,6 +271,73 @@ def test_revolut_transactions_round_trip_through_parser():
     assert rows['rev_l2']['category_text'] == ''
 
 
+def test_revolut_credit_card_repayment_imports_as_spending(db, user_id):
+    # Synced through the connector: the importer must not turn the repayment back
+    # into a transfer because of Revolut's "transfers" label.
+    text, _ = sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('pay', -2331, 27, id='rep-1', type='TRANSFER', description='To EUR', category='transfers',
+                   account={'id': 'cur', 'type': 'CURRENT'}),
+        revolut_tx('card', 2331, 27, id='rep-1', type='TRANSFER', description='From EUR', category='transfers',
+                   account={'id': 'cred', 'type': 'CREDIT'}),
+    ], {})
+    write_source_file('revolut', '2026_03_28_sync.csv', text)
+    account_id = make_account(db, user_id, 'Revolut EUR')
+    import_with_settings(db, user_id, 'revolut', {
+        'currency_accounts': {'EUR': account_id}, 'enabled_currencies': ['EUR'],
+    })
+    assert transaction_rows(db) == [('rev_pay', account_id, 'expense', 23.31)]
+
+
+def revolut_fund_csv():
+    """A money-market fund pocket that held 2000.00: 90 taken out, then 500 put in,
+    with 1.00 of return showing in the balance in between."""
+    fund = {'id': 'fund', 'type': 'SAVINGS_EXTERNAL'}
+    current = {'id': 'cur', 'type': 'CURRENT'}
+    text, _ = sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('out-f', -9000, 2, id='mv-1', type='TRANSFER', balance=191000, account=fund,
+                   description='From Fondos Monetarios Flexibles', category='transfers'),
+        revolut_tx('out-c', 9000, 2, id='mv-1', type='TRANSFER', balance=9000, account=current,
+                   description='From Fondos Monetarios Flexibles', category='transfers'),
+        revolut_tx('in-c', -50000, 5, id='mv-2', type='TRANSFER', balance=-41000, account=current,
+                   description='To Fondos Monetarios Flexibles', category='transfers'),
+        revolut_tx('in-f', 50000, 5, id='mv-2', type='TRANSFER', balance=241100, account=fund,
+                   description='To Fondos Monetarios Flexibles', category='transfers'),
+    ], {})
+    return text
+
+
+def test_revolut_fund_pocket_becomes_a_money_market_fund_holding(db, user_id):
+    write_source_file('revolut', '2026_03_06_sync.csv', revolut_fund_csv())
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    settings = {'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR']}
+    # Before investments were on, the pocket's legs were cash (internal transfers).
+    import_with_settings(db, user_id, 'revolut', dict(settings))
+    assert {row[0] for row in transaction_rows(db)} == {'rev_out-f', 'rev_out-c', 'rev_in-c', 'rev_in-f'}
+
+    settings.update(create_investments=True, investment_account_id=make_investment_account(db, user_id, 'Funds'))
+    result = import_with_settings(db, user_id, 'revolut', dict(settings))
+    assert (result['ops_created'], result['holdings_created']) == (3, 1)
+    # The pocket's legs left the cash account; the current-account legs stay as transfers.
+    assert transaction_rows(db) == [('rev_in-c', cash_id, 'transfer', -500.0), ('rev_out-c', cash_id, 'transfer', 90.0)]
+
+    holding = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Fondos Monetarios Flexibles EUR'"
+                         ).fetchone()
+    assert (holding['asset_class'], holding['avg_cost'], holding['current_price']) == ('Money Market Fund', 2410, 2411)
+    ops = [(row['operation_type'], row['amount']) for row in db.execute(
+        'SELECT * FROM investment_operations ORDER BY operation_date, id')]
+    assert ops == [('deposit', 2000.0), ('withdrawal', 90.0), ('deposit', 500.0)]
+    assert [(row['valuation_date'], row['total_value'], row['return_amount']) for row in db.execute(
+        'SELECT * FROM investment_valuations ORDER BY valuation_date')] == [
+        ('2026-03-02', 1910.0, 0.0), ('2026-03-05', 2411.0, 1.0)]
+    item = next(item for item in ft.build_investment_dashboard_data(db, user_id, 'EUR')['holdings']
+                if item['id'] == holding['id'])
+    assert item['total_return_abs_base'] == 1.0
+
+    again = import_with_settings(db, user_id, 'revolut', dict(settings))
+    assert (again['ops_created'], again['ops_skipped']) == (0, 2)
+    assert db.execute('SELECT COUNT(*) FROM investment_valuations').fetchone()[0] == 2
+
+
 def test_parse_revolut_curl():
     session = sync_connectors.parse_revolut_curl(REVOLUT_CURL)
 

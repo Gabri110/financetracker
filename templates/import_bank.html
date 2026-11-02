@@ -104,13 +104,14 @@
                             {% endfor %}
                         </select>
                     </div>
+                    {% endif %}
                     {% if source.investments %}
                     <div class="mb-3">
                         <div class="form-check">
                             <input class="form-check-input" type="checkbox" id="create_investments_{{ source_key }}" name="create_investments"
-                                   {% if settings.create_investments or settings.create_investments is not defined %}checked{% endif %}>
+                                   {% if settings.create_investments or (settings.create_investments is not defined and source.investments_default) %}checked{% endif %}>
                             <label class="form-check-label" for="create_investments_{{ source_key }}">
-                                Also create investment operations (settled BUY rows with shares &amp; price)
+                                {{ source.investments_label }}
                             </label>
                         </div>
                         <select class="form-select mt-2" name="investment_account_id">
@@ -126,7 +127,6 @@
                         <div class="form-text">No dashboard investment accounts exist yet — create one under Investments.</div>
                         {% endif %}
                     </div>
-                    {% endif %}
                     {% endif %}
 
                     <div class="mb-3">
@@ -224,6 +224,9 @@
                     {{ preview.investment_plan.existing_count }} already imported.
                     {% if preview.investment_plan.new_holdings %}
                     New holdings: {{ preview.investment_plan.new_holdings | join(', ') }}.
+                    {% endif %}
+                    {% if preview.investment_plan.fund_rows_moved %}
+                    {{ preview.investment_plan.fund_rows_moved }} fund-pocket rows go to the holdings instead of the cash account.
                     {% endif %}
                 </div>
                 {% endif %}

@@ -274,7 +274,7 @@
                         <input type="date" class="form-control" name="valuation_date" value="{{ today }}" required>
                     </div>
                     <div class="col-12" id="evolution-total-wrapper">
-                        <label class="form-label">New Total Value (Mintos)</label>
+                        <label class="form-label">New Total Value</label>
                         <input type="number" class="form-control" name="total_value" id="evolution-total" step="0.00000001" min="0">
                     </div>
                     <div class="col-12" id="evolution-pct-wrapper">
@@ -422,12 +422,12 @@ new Chart(performanceCtx, {
         const selected = holdingSelect.options[holdingSelect.selectedIndex];
         const assetClass = selected ? selected.dataset.assetClass : '';
 
-        if (assetClass === 'Mintos Lending') {
+        if (assetClass === 'Mintos Lending' || assetClass === 'Money Market Fund') {
             totalWrapper.style.display = 'block';
             pctWrapper.style.display = 'none';
             totalInput.required = true;
             pctInput.required = false;
-            help.textContent = 'Mintos selected: enter the new total value. Positive delta is recorded as automatic return.';
+            help.textContent = 'Enter the new total value; the change since the last value (net of money moved in or out) is the return.';
             return;
         }
 
@@ -444,7 +444,7 @@ new Chart(performanceCtx, {
         pctWrapper.style.display = 'none';
         totalInput.required = false;
         pctInput.required = false;
-        help.textContent = 'Select Mintos Lending or Fixed Income Fund holding to enable automation.';
+        help.textContent = 'Select a Mintos Lending, Money Market Fund or Fixed Income Fund holding to enable automation.';
     }
 
     holdingSelect.addEventListener('change', syncMode);

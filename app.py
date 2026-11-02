@@ -155,11 +155,15 @@ INVESTMENT_ASSET_CLASSES = (
     'Fixed Income Fund',
     'Private Equity Fund',
     'Mintos Lending',
+    'Money Market Fund',
     'Cash',
 )
 # Classes whose value moves through manual/imported "evolution" valuations rather
 # than market prices; their returns are read from investment_valuations.
-VALUATION_TRACKED_CLASSES = ('Mintos Lending', 'Fixed Income Fund')
+VALUATION_TRACKED_CLASSES = ('Mintos Lending', 'Fixed Income Fund', 'Money Market Fund')
+# Held as one total value (quantity 1, current_price = value, avg_cost = money put
+# in): deposits and withdrawals move money in and out, evolutions set the value.
+TOTAL_VALUE_CLASSES = ('Mintos Lending', 'Money Market Fund')
 # Note on the duplicate 'dividend' operations older versions wrote per valuation
 # (removed by migrate_drop_synthetic_return_ops).
 SYNTHETIC_RETURN_NOTE_PREFIX = 'Auto return from valuation'
@@ -171,7 +175,10 @@ BANK_IMPORT_SOURCES = {
         'folder': os.path.join(RAW_DATA_DIR, 'revolut'),
         'extensions': ('.csv',),
         'multi_currency': True,
-        'investments': False,
+        'investments': True,
+        'investments_default': False,
+        'investments_label': 'Money-market fund pockets become deposits and withdrawals of a '
+                             '"Fondos Monetarios Flexibles" holding per currency, valued at Revolut\'s balance',
         # The Iberia Cards bill is debited from Revolut EUR; without this the
         # charges (imported from the statements) would be double-counted.
         # MyInvestor movements are all internal transfers (see parse_myinvestor_csv).
@@ -250,6 +257,12 @@ BANK_IMPORT_SOURCES = {
         'archived': True,
     },
 }
+# A Revolut credit card repayment, booked as the card's spending (its purchases
+# are not in the export).
+REVOLUT_CREDIT_REPAYMENT_TEXT = 'Revolut credit card repayment'
+# Holding a Revolut money-market fund pocket (account_type SAVINGS_EXTERNAL) is
+# imported into, one per currency, when the Revolut import creates investments.
+REVOLUT_FUND_HOLDING_NAME = 'Fondos Monetarios Flexibles {currency}'
 TRADE_REPUBLIC_INCOME_TYPES = {
     'TRANSFER_INBOUND',
     'TRANSFER_INSTANT_INBOUND',
@@ -659,6 +672,14 @@ def migrate_clear_none_text(db):
     db.execute("UPDATE transactions SET description = '' WHERE description = 'None'")
 
 
+def migrate_link_cash_holdings(db):
+    """A holding can mirror a cash account (a 3% current account, a broker's cash):
+    its value is the account's balance and its return the interest booked there,
+    in linked_category_id (and its own dividend operations)."""
+    add_column_if_missing(db, 'investment_holdings', 'linked_account_id', 'INTEGER')
+    add_column_if_missing(db, 'investment_holdings', 'linked_category_id', 'INTEGER')
+
+
 MIGRATIONS = [
     migrate_add_late_columns,
     migrate_add_indexes,
@@ -668,6 +689,7 @@ MIGRATIONS = [
     migrate_normalize_category_colors,
     migrate_opening_balances_and_transfer_legs,
     migrate_clear_none_text,
+    migrate_link_cash_holdings,
 ]
 
 
@@ -2207,7 +2229,7 @@ def parse_decimal_field(raw_value, field_name, quantize_to=None):
 
 
 def get_holding_value_components(holding):
-    if holding['asset_class'] == 'Mintos Lending':
+    if holding['asset_class'] in TOTAL_VALUE_CLASSES:
         current_value = Decimal(str(holding['current_price'] or 0)).quantize(DECIMAL_MONEY_PLACES)
         invested_value = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
         return current_value, invested_value
@@ -2240,8 +2262,8 @@ def trade_price_or_current(db, holding, trade_date, trade_price):
 
 
 def get_net_contributions(db, user_id, holding_id, after_date, until_date=None):
-    """Money put into a holding (deposits + buys - sell proceeds) dated after
-    after_date (exclusive) and up to until_date (inclusive, open-ended if None)."""
+    """Money put into a holding (deposits + buys - sell proceeds - withdrawals) dated
+    after after_date (exclusive) and up to until_date (inclusive, open-ended if None)."""
     params = [user_id, holding_id, after_date or '']
     until_filter = ''
     if until_date:
@@ -2249,7 +2271,7 @@ def get_net_contributions(db, user_id, holding_id, after_date, until_date=None):
         params.append(until_date)
     row = db.execute(
         f'''SELECT COALESCE(SUM(CASE WHEN operation_type IN ('deposit', 'buy') THEN amount
-                                     WHEN operation_type = 'sell' THEN -amount
+                                     WHEN operation_type IN ('sell', 'withdrawal') THEN -amount
                                      ELSE 0 END), 0) AS total
             FROM investment_operations
             WHERE user_id = ? AND holding_id = ? AND operation_date > ? {until_filter}''',
@@ -2301,6 +2323,33 @@ def get_valuation_tracked_ytd(db, user_id, holding, current_value, year):
     start_value = Decimal(str(start['total_value'] or 0)).quantize(DECIMAL_MONEY_PLACES)
     contributions = get_net_contributions(db, user_id, holding['id'], start['valuation_date'])
     return current_value - (start_value + contributions)
+
+
+def get_linked_cash_components(db, user_id, holding, year):
+    """For a holding linked to a cash account: (value, cost basis, currency, interest
+    this year). The value is the account's balance and the cost basis that balance
+    less the interest it earned (income in the holding's linked category), so the
+    return is the interest. None for any other holding."""
+    keys = holding.keys()
+    if 'linked_account_id' not in keys or not holding['linked_account_id']:
+        return None
+    account = db.execute('SELECT currency FROM accounts WHERE id = ? AND user_id = ?',
+                         (holding['linked_account_id'], user_id)).fetchone()
+    if not account:
+        return None
+    value = Decimal(str(get_account_current_balance(db, user_id, holding['linked_account_id'])))
+    interest = interest_year = Decimal(0)
+    if holding['linked_category_id']:
+        row = db.execute(
+            '''SELECT COALESCE(SUM(amount), 0) AS total,
+                      COALESCE(SUM(CASE WHEN strftime('%Y', date) = ? THEN amount ELSE 0 END), 0) AS year_total
+               FROM transactions
+               WHERE user_id = ? AND account_id = ? AND category_id = ? AND transaction_type = 'income' ''',
+            (year, user_id, holding['linked_account_id'], holding['linked_category_id']),
+        ).fetchone()
+        interest, interest_year = Decimal(str(row['total'])), Decimal(str(row['year_total']))
+    value = value.quantize(DECIMAL_MONEY_PLACES)
+    return value, (value - interest).quantize(DECIMAL_MONEY_PLACES), account['currency'], interest_year
 
 
 def get_investment_accounts(db, user_id):
@@ -2360,11 +2409,16 @@ def build_investment_dashboard_data(db, user_id, base_currency):
             yearly_map[holding_id] += contribution
 
     for row in holdings:
-        current_value_dec, cost_basis_dec = get_holding_value_components(row)
+        linked = get_linked_cash_components(db, user_id, row, current_year)
+        if linked:
+            current_value_dec, cost_basis_dec, value_currency, linked_interest_year = linked
+        else:
+            current_value_dec, cost_basis_dec = get_holding_value_components(row)
+            value_currency, linked_interest_year = row['currency'], None
         current_value = float(current_value_dec)
         cost_basis = float(cost_basis_dec)
-        converted_current = convert_amount(db, current_value, row['currency'], base_currency)
-        converted_cost = convert_amount(db, cost_basis, row['currency'], base_currency)
+        converted_current = convert_amount(db, current_value, value_currency, base_currency)
+        converted_cost = convert_amount(db, cost_basis, value_currency, base_currency)
 
         total_portfolio_value += converted_current
         invested_capital += converted_cost
@@ -2385,7 +2439,10 @@ def build_investment_dashboard_data(db, user_id, base_currency):
         item['total_return_pct'] = round(total_return_abs_base / converted_cost * 100, 6) if converted_cost > 0 else None
 
         created_year = (row['created_at'] or '')[:4]
-        if row['asset_class'] in VALUATION_TRACKED_CLASSES:
+        if linked:
+            ytd_return_base = (convert_amount(db, float(linked_interest_year), value_currency, base_currency)
+                               + float(yearly_map[row['id']]))
+        elif row['asset_class'] in VALUATION_TRACKED_CLASSES:
             ytd_native = get_valuation_tracked_ytd(db, user_id, row, current_value_dec, current_year)
             if ytd_native is None:
                 # No valuation before this year: the whole history is this year's.
@@ -3073,74 +3130,77 @@ def add_investment_holding():
             current_price = parse_decimal_field(request.form.get('current_price', 0), 'Current price', DECIMAL_MONEY_PLACES)
         except ValueError:
             flash('Quantity and prices must be numeric.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=None,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, None, investment_accounts)
 
         valid_account = any(acc['id'] == account_id for acc in investment_accounts)
         if not valid_account:
             flash('Invalid investment account selected.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=None,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, None, investment_accounts)
         if not asset_name:
             flash('Asset name is required.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=None,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, None, investment_accounts)
         if asset_class not in INVESTMENT_ASSET_CLASSES:
             flash('Invalid asset class selected.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=None,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, None, investment_accounts)
         if asset_class == 'IF' and not isin:
             flash('IF holdings require an ISIN.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=None,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
-        if asset_class == 'Mintos Lending':
+            return render_holding_form(db, None, investment_accounts)
+        if asset_class in TOTAL_VALUE_CLASSES:
             quantity = Decimal('1').quantize(DECIMAL_QUANTITY_PLACES)
 
         if quantity < 0 or avg_cost < 0 or current_price < 0:
             flash('Quantity and prices cannot be negative.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=None,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, None, investment_accounts)
 
+        linked_account_id, linked_category_id = holding_link_from_form(db, current_user.id)
         db.execute(
             '''INSERT INTO investment_holdings
-               (user_id, account_id, asset_name, ticker, isin, asset_class, currency, quantity, avg_cost, current_price, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)''',
-            (current_user.id, account_id, asset_name, ticker, isin, asset_class, currency, float(quantity), float(avg_cost), float(current_price)),
+               (user_id, account_id, asset_name, ticker, isin, asset_class, currency, quantity, avg_cost, current_price,
+                linked_account_id, linked_category_id, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)''',
+            (current_user.id, account_id, asset_name, ticker, isin, asset_class, currency, float(quantity), float(avg_cost),
+             float(current_price), linked_account_id, linked_category_id),
         )
         db.commit()
         flash('Holding added successfully.', 'success')
         return redirect(url_for('investments'))
 
+    return render_holding_form(db, None, investment_accounts)
+
+
+def render_holding_form(db, holding, investment_accounts):
+    """The add/edit holding page, with the cash accounts and income categories a
+    holding can be linked to (its value then follows that account's balance)."""
     return render_template(
         'investment_holding_form.html',
-        holding=None,
+        holding=holding,
         investment_accounts=investment_accounts,
         asset_classes=INVESTMENT_ASSET_CLASSES,
+        cash_accounts=db.execute(
+            "SELECT id, name, currency FROM accounts WHERE user_id = ? AND account_type != 'investment' ORDER BY name",
+            (current_user.id,),
+        ).fetchall(),
+        income_categories=db.execute(
+            "SELECT id, name, icon FROM categories WHERE user_id = ? AND category_type = 'income' ORDER BY name",
+            (current_user.id,),
+        ).fetchall(),
     )
+
+
+def holding_link_from_form(db, user_id):
+    """(linked_account_id, linked_category_id) posted by the holding form; ids that
+    aren't the user's cash account / income category are dropped."""
+    account_id = request.form.get('linked_account_id', type=int)
+    category_id = request.form.get('linked_category_id', type=int)
+    if account_id and not db.execute(
+        "SELECT 1 FROM accounts WHERE id = ? AND user_id = ? AND account_type != 'investment'", (account_id, user_id),
+    ).fetchone():
+        account_id = None
+    if not account_id or (category_id and not db.execute(
+        "SELECT 1 FROM categories WHERE id = ? AND user_id = ? AND category_type = 'income'", (category_id, user_id),
+    ).fetchone()):
+        category_id = None
+    return account_id, category_id
 
 
 @app.route('/investments/holdings/<int:holding_id>/edit', methods=['GET', 'POST'])
@@ -3185,57 +3245,27 @@ def edit_investment_holding(holding_id):
             current_price = parse_decimal_field(request.form.get('current_price', 0), 'Current price', DECIMAL_MONEY_PLACES)
         except ValueError:
             flash('Quantity and prices must be numeric.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=holding,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, holding, investment_accounts)
 
         valid_account = any(acc['id'] == account_id for acc in investment_accounts)
         if not valid_account:
             flash('Invalid investment account selected.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=holding,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, holding, investment_accounts)
         if not asset_name:
             flash('Asset name is required.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=holding,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, holding, investment_accounts)
         if asset_class not in INVESTMENT_ASSET_CLASSES:
             flash('Invalid asset class selected.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=holding,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, holding, investment_accounts)
         if asset_class == 'IF' and not isin:
             flash('IF holdings require an ISIN.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=holding,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
-        if asset_class == 'Mintos Lending':
+            return render_holding_form(db, holding, investment_accounts)
+        if asset_class in TOTAL_VALUE_CLASSES:
             quantity = Decimal('1').quantize(DECIMAL_QUANTITY_PLACES)
 
         if quantity < 0 or avg_cost < 0 or current_price < 0:
             flash('Quantity and prices cannot be negative.', 'danger')
-            return render_template(
-                'investment_holding_form.html',
-                holding=holding,
-                investment_accounts=investment_accounts,
-                asset_classes=INVESTMENT_ASSET_CLASSES,
-            )
+            return render_holding_form(db, holding, investment_accounts)
 
         db.execute(
             '''UPDATE investment_holdings
@@ -3248,6 +3278,8 @@ def edit_investment_holding(holding_id):
                    quantity = ?,
                    avg_cost = ?,
                    current_price = ?,
+                   linked_account_id = ?,
+                   linked_category_id = ?,
                    updated_at = CURRENT_TIMESTAMP
                WHERE id = ? AND user_id = ?''',
             (
@@ -3260,6 +3292,7 @@ def edit_investment_holding(holding_id):
                 float(quantity),
                 float(avg_cost),
                 float(current_price),
+                *holding_link_from_form(db, current_user.id),
                 holding_id,
                 current_user.id,
             ),
@@ -3274,12 +3307,7 @@ def edit_investment_holding(holding_id):
         flash('Holding updated successfully.', 'success')
         return redirect(url_for('investments'))
 
-    return render_template(
-        'investment_holding_form.html',
-        holding=holding,
-        investment_accounts=investment_accounts,
-        asset_classes=INVESTMENT_ASSET_CLASSES,
-    )
+    return render_holding_form(db, holding, investment_accounts)
 
 
 @app.route('/investments/holdings/<int:holding_id>/delete', methods=['POST'])
@@ -3510,7 +3538,7 @@ def add_investment_operation():
                     today=datetime.now().strftime('%Y-%m-%d'),
                 )
 
-        if operation_type not in ('buy', 'sell', 'dividend', 'deposit'):
+        if operation_type not in ('buy', 'sell', 'dividend', 'deposit', 'withdrawal'):
             flash('Invalid operation type.', 'danger')
             return render_template(
                 'investment_operation_form.html',
@@ -3538,8 +3566,9 @@ def add_investment_operation():
                     holdings=holdings,
                     today=datetime.now().strftime('%Y-%m-%d'),
                 )
-            if holding['asset_class'] == 'Mintos Lending':
-                flash('Mintos Lending is treated as account money. Use Evolution / Auto Returns instead of buy/sell.', 'warning')
+            if holding['asset_class'] in TOTAL_VALUE_CLASSES:
+                flash(f"{holding['asset_class']} is held as one total value. Use Deposit / Withdrawal and "
+                      'Evolution instead of buy/sell.', 'warning')
                 return render_template(
                     'investment_operation_form.html',
                     investment_accounts=investment_accounts,
@@ -3624,8 +3653,9 @@ def add_investment_operation():
                         today=datetime.now().strftime('%Y-%m-%d'),
                     )
 
-                if holding['asset_class'] == 'Mintos Lending':
-                    flash('Mintos Lending does not use dividend reinvest share logic. Use Deposit or Evolution instead.', 'warning')
+                if holding['asset_class'] in TOTAL_VALUE_CLASSES:
+                    flash(f"{holding['asset_class']} does not use dividend reinvest share logic. "
+                          'Use Deposit or Evolution instead.', 'warning')
                     return render_template(
                         'investment_operation_form.html',
                         investment_accounts=investment_accounts,
@@ -3651,9 +3681,10 @@ def add_investment_operation():
                     (float(new_qty), float(new_avg), float(new_price), holding['id'], current_user.id),
                 )
 
-        elif operation_type == 'deposit':
+        elif operation_type in ('deposit', 'withdrawal'):
+            label = operation_type.capitalize()
             if not holding:
-                flash('Deposit operation requires selecting a holding.', 'danger')
+                flash(f'{label} operation requires selecting a holding.', 'danger')
                 return render_template(
                     'investment_operation_form.html',
                     investment_accounts=investment_accounts,
@@ -3661,8 +3692,8 @@ def add_investment_operation():
                     today=datetime.now().strftime('%Y-%m-%d'),
                 )
 
-            if holding['asset_class'] != 'Mintos Lending':
-                flash('Deposit operation is currently only for Mintos Lending holdings.', 'danger')
+            if holding['asset_class'] not in TOTAL_VALUE_CLASSES:
+                flash(f'{label} operations are only for Mintos Lending and Money Market Fund holdings.', 'danger')
                 return render_template(
                     'investment_operation_form.html',
                     investment_accounts=investment_accounts,
@@ -3671,7 +3702,7 @@ def add_investment_operation():
                 )
 
             if amount <= 0:
-                flash('Deposit amount must be positive.', 'danger')
+                flash(f'{label} amount must be positive.', 'danger')
                 return render_template(
                     'investment_operation_form.html',
                     investment_accounts=investment_accounts,
@@ -3679,23 +3710,7 @@ def add_investment_operation():
                     today=datetime.now().strftime('%Y-%m-%d'),
                 )
 
-            old_invested = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
-            old_value = Decimal(str(holding['current_price'] or 0)).quantize(DECIMAL_MONEY_PLACES)
-            new_invested = (old_invested + amount).quantize(DECIMAL_MONEY_PLACES)
-            # Same rule as import_mintos_statement: a deposit dated on or before the
-            # newest valuation is already inside that value.
-            latest = get_latest_valuation(db, current_user.id, holding['id'])
-            new_value = old_value
-            if operation_date > (latest['valuation_date'] if latest else ''):
-                new_value = (old_value + amount).quantize(DECIMAL_MONEY_PLACES)
-
-            db.execute(
-                '''UPDATE investment_holdings
-                   SET quantity = ?, avg_cost = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
-                   WHERE id = ? AND user_id = ?''',
-                (1.0, float(new_invested), float(new_value), holding['id'], current_user.id),
-            )
-
+            apply_total_value_flow(db, current_user.id, holding, operation_type, amount, operation_date)
             quantity = Decimal('0')
             price_per_unit = Decimal('0')
 
@@ -3765,6 +3780,28 @@ def add_investment_snapshot():
     return redirect(url_for('investments'))
 
 
+def apply_total_value_flow(db, user_id, holding, operation_type, amount, operation_date):
+    """Move money into ('deposit') or out of ('withdrawal') a total-value holding:
+    what's invested changes by the amount, and so does the value unless the flow is
+    dated on or before the newest valuation (then that value already includes it,
+    the same rule as import_mintos_statement). The caller records the operation."""
+    sign = Decimal(1) if operation_type == 'deposit' else Decimal(-1)
+    current = db.execute('SELECT avg_cost, current_price FROM investment_holdings WHERE id = ? AND user_id = ?',
+                         (holding['id'], user_id)).fetchone()
+    invested = Decimal(str(current['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
+    value = Decimal(str(current['current_price'] or 0)).quantize(DECIMAL_MONEY_PLACES)
+    invested = (invested + sign * amount).quantize(DECIMAL_MONEY_PLACES)
+    latest = get_latest_valuation(db, user_id, holding['id'])
+    if operation_date > (latest['valuation_date'] if latest else ''):
+        value = (value + sign * amount).quantize(DECIMAL_MONEY_PLACES)
+    db.execute(
+        '''UPDATE investment_holdings
+           SET quantity = 1, avg_cost = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ? AND user_id = ?''',
+        (float(invested), float(value), holding['id'], user_id),
+    )
+
+
 def is_latest_valuation(db, user_id, holding_id, valuation_date):
     """A back-dated valuation (a back-fill, an older statement) is history: only
     the newest one may set the holding's current value."""
@@ -3775,7 +3812,7 @@ def is_latest_valuation(db, user_id, holding_id, valuation_date):
 
 
 def apply_mintos_evolution(db, user_id, holding, valuation_date, total_value, note='', base_value=None):
-    """Set a Mintos Lending holding's current total value at a date: record a
+    """Set a total-value holding's (Mintos, money market fund) value at a date: record a
     valuation whose return_amount is the change vs the base value (the previous
     valuation plus deposits since). Shared by the manual evolution route and the
     statement importer."""
@@ -3850,14 +3887,14 @@ def add_investment_evolution():
     computed_return_amount = None
     computed_return_pct = None
 
-    if holding_class == 'Mintos Lending':
+    if holding_class in TOTAL_VALUE_CLASSES:
         try:
             computed_total_value = parse_decimal_field(total_value_raw, 'Total value', DECIMAL_MONEY_PLACES)
         except ValueError:
-            flash('Mintos evolution requires a valid total value.', 'danger')
+            flash('This evolution requires a valid total value.', 'danger')
             return redirect(url_for('investments'))
         if computed_total_value <= 0:
-            flash('Mintos total value must be greater than zero.', 'danger')
+            flash('The total value must be greater than zero.', 'danger')
             return redirect(url_for('investments'))
         apply_mintos_evolution(db, current_user.id, holding, valuation_date, computed_total_value, note)
         db.commit()
@@ -3881,10 +3918,11 @@ def add_investment_evolution():
             return redirect(url_for('investments'))
 
     else:
-        flash('Evolution automation is currently available for Mintos Lending and Fixed Income Fund holdings.', 'warning')
+        flash('Evolution automation is available for Mintos Lending, Money Market Fund and Fixed Income Fund '
+              'holdings.', 'warning')
         return redirect(url_for('investments'))
 
-    # Mintos Lending is handled earlier via apply_mintos_evolution; only the
+    # Total-value classes are handled earlier via apply_mintos_evolution; only the
     # per-share classes (Fixed Income Fund) reach this point.
     new_price = (computed_total_value / quantity).quantize(DECIMAL_MONEY_PLACES)
     quantity_to_store = quantity
@@ -4206,10 +4244,23 @@ def parse_revolut_csv(csv_text):
         if (row.get('type') or '').strip().upper() == 'TRANSFER':
             pair_counts[((row.get('id') or '').strip(), normalize_currency(row.get('currency')))] += 1
 
+    # The credit card's purchases are not in the export, only its repayments: a
+    # TRANSFER pair from the current account into the CREDIT pocket. The repayment
+    # is booked as the card's spending and the card pocket's leg is left out, or
+    # the spending would never show and the pair would just cancel out.
+    credit_repayment_ids = {
+        (row.get('id') or '').strip() for row in completed_rows
+        if (row.get('account_type') or '').strip().upper() == 'CREDIT'
+    }
+
     rows = []
+    investment_rows = []
     for row in completed_rows:
         raw_id = (row.get('id') or '').strip()
         leg_id = (row.get('legId') or '').strip() or raw_id
+        if (row.get('account_type') or '').strip().upper() == 'CREDIT':
+            skipped['CREDIT_CARD_POCKET'] += 1
+            continue
 
         date = (
             parse_bank_export_date(row.get('completedDate'))
@@ -4230,10 +4281,28 @@ def parse_revolut_csv(csv_text):
 
         row_type = (row.get('type') or '').strip().upper()
         currency = normalize_currency(row.get('currency'))
-        if row_type == 'EXCHANGE' or (row_type == 'TRANSFER' and pair_counts.get((raw_id, currency), 0) >= 2):
+        credit_repayment = row_type == 'TRANSFER' and raw_id in credit_repayment_ids
+        if credit_repayment:
+            transaction_type = 'expense'
+        elif row_type == 'EXCHANGE' or (row_type == 'TRANSFER' and pair_counts.get((raw_id, currency), 0) >= 2):
             transaction_type = 'transfer'
         else:
             transaction_type = 'income' if amount >= 0 else 'expense'
+
+        if credit_repayment:
+            # Without the bank's "transfers" label, which would make it a transfer again.
+            rows.append({
+                'id_transaction': f'rev_{leg_id}',
+                'legacy_id': raw_id or None,
+                'date': date,
+                'amount': amount,
+                'transaction_type': transaction_type,
+                'currency': currency,
+                'category_text': '',
+                'description': REVOLUT_CREDIT_REPAYMENT_TEXT,
+                'payee': 'Revolut',
+            })
+            continue
 
         description = (row.get('description') or '').strip()
         comment = (row.get('comment') or '').strip()
@@ -4243,6 +4312,27 @@ def parse_revolut_csv(csv_text):
             memo_parts.append(comment)
         if reason:
             memo_parts.append(f'[{reason}]')
+
+        # A money-market fund pocket's leg: with investments on, it becomes a deposit
+        # or withdrawal of that fund's holding, valued at the pocket's balance (which
+        # includes the returns earned since its previous movement), instead of cash.
+        fund_pocket = (row.get('account_type') or '').strip().upper() == 'SAVINGS_EXTERNAL'
+        if fund_pocket:
+            try:
+                balance = (Decimal((row.get('balance') or '').strip() or '0') / 100).quantize(Decimal('0.01'))
+            except InvalidOperation:
+                balance = None
+            if balance is not None and amount:
+                investment_rows.append({
+                    'id_transaction': f'rev_{leg_id}',
+                    'date': date,
+                    'datetime': (row.get('completedDate') or row.get('startedDate') or '').strip(),
+                    'operation': 'DEPOSIT' if amount > 0 else 'WITHDRAWAL',
+                    'amount': abs(amount),
+                    'balance': balance,
+                    'currency': currency,
+                    'name': REVOLUT_FUND_HOLDING_NAME.format(currency=currency),
+                })
 
         rows.append({
             # legId (unique per leg) — using id would collapse exchange/vault pairs.
@@ -4256,9 +4346,10 @@ def parse_revolut_csv(csv_text):
             'category_text': (row.get('category') or '').strip() or (row.get('merchant_category') or '').strip(),
             'description': ' | '.join(memo_parts),
             'payee': (row.get('merchant_name') or '').strip(),
+            'fund_pocket': fund_pocket,
         })
 
-    return {'rows': rows, 'investment_rows': [], 'skipped': dict(skipped)}
+    return {'rows': rows, 'investment_rows': investment_rows, 'skipped': dict(skipped)}
 
 
 def parse_trade_republic_csv(csv_text):
@@ -5216,8 +5307,16 @@ def build_bank_import_plan(db, user_id, source, settings):
     skipped_unmapped = 0
     skipped_before_date = 0
     pattern_transfers = 0
+    # Revolut fund pockets go to their holding instead of the cash account.
+    funds_to_holdings = bool(
+        config['investments'] and settings.get('create_investments') and settings.get('investment_account_id')
+    )
+    fund_rows_moved = 0
 
     for row in data['rows']:
+        if funds_to_holdings and row.get('fund_pocket'):
+            fund_rows_moved += 1
+            continue
         # User-configured patterns (e.g. the Iberia Cards bill debit) force
         # transfer type so the same money isn't counted as expense twice.
         pattern_forced = False
@@ -5331,16 +5430,27 @@ def build_bank_import_plan(db, user_id, source, settings):
         }
         new_rows = [row for row in investment_rows if row['id_transaction'] not in existing_ops]
         investment_account = accounts.get(investment_account_id)
+        if source == 'revolut':
+            existing_names = {
+                row['asset_name'] for row in db.execute(
+                    'SELECT asset_name FROM investment_holdings WHERE user_id = ? AND account_id = ?',
+                    (user_id, investment_account_id),
+                ).fetchall()
+            }
+            new_holdings = sorted({row['name'] for row in new_rows if row['name'] not in existing_names})
+        else:
+            new_holdings = sorted({
+                f"{row['name'] or row['symbol']} ({row['symbol']})"
+                for row in new_rows if row['operation'] == 'BUY' and row['symbol'] not in existing_isins
+            })
         investment_plan = {
             'account_id': investment_account_id,
             'account_name': investment_account['name'] if investment_account else None,
             'rows': investment_rows,
             'new_count': len(new_rows),
             'existing_count': len(investment_rows) - len(new_rows),
-            'new_holdings': sorted({
-                f"{row['name'] or row['symbol']} ({row['symbol']})"
-                for row in new_rows if row['operation'] == 'BUY' and row['symbol'] not in existing_isins
-            }),
+            'new_holdings': new_holdings,
+            'fund_rows_moved': fund_rows_moved,
         }
 
     samples = list(reversed(prepared[-10:]))
@@ -5432,6 +5542,83 @@ def tr_decimal_magnitude(text):
         return abs(Decimal((text or '').strip() or '0')).quantize(DECIMAL_MONEY_PLACES)
     except InvalidOperation:
         return Decimal('0')
+
+
+def import_revolut_fund_ops(db, user_id, investment_account_id, fund_rows):
+    """Book Revolut money-market fund movements on one Money Market Fund holding per
+    currency: each new movement is a deposit or withdrawal, and the pocket's balance
+    after a day's last movement is that day's valuation, so the returns earned
+    between movements show up. The first movement of a holding also books what the
+    pocket held before it as an opening deposit. Idempotent by id_transaction (and
+    one valuation per day). Returns (created, skipped, holdings_created)."""
+    created = skipped = holdings_created = 0
+    existing_ops = {
+        row['id_transaction'] for row in db.execute(
+            'SELECT id_transaction FROM investment_operations WHERE user_id = ? AND id_transaction IS NOT NULL',
+            (user_id,),
+        ).fetchall()
+    }
+    by_currency = defaultdict(list)
+    for row in fund_rows:
+        by_currency[row['currency']].append(row)
+
+    for currency, rows in by_currency.items():
+        rows.sort(key=lambda row: (row['date'], row.get('datetime') or '', row['id_transaction']))
+        name = REVOLUT_FUND_HOLDING_NAME.format(currency=currency)
+        holding = db.execute(
+            '''SELECT * FROM investment_holdings
+               WHERE user_id = ? AND account_id = ? AND asset_name = ? AND asset_class = 'Money Market Fund'
+               ORDER BY id LIMIT 1''',
+            (user_id, investment_account_id, name),
+        ).fetchone()
+        if not holding:
+            cursor = db.execute(
+                '''INSERT INTO investment_holdings
+                   (user_id, account_id, asset_name, ticker, isin, asset_class, currency, quantity, avg_cost,
+                    current_price, updated_at)
+                   VALUES (?, ?, ?, '', '', 'Money Market Fund', ?, 1, 0, 0, CURRENT_TIMESTAMP)''',
+                (user_id, investment_account_id, name, currency),
+            )
+            holding = db.execute('SELECT * FROM investment_holdings WHERE id = ?', (cursor.lastrowid,)).fetchone()
+            holdings_created += 1
+
+        def book(op_id, operation_type, amount, date, note, holding=holding, currency=currency):
+            apply_total_value_flow(db, user_id, holding, operation_type, amount, date)
+            db.execute(
+                '''INSERT INTO investment_operations
+                   (user_id, account_id, holding_id, operation_type, amount, currency, note, operation_date,
+                    id_transaction)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (user_id, investment_account_id, holding['id'], operation_type, float(amount), currency, note, date,
+                 op_id),
+            )
+            existing_ops.add(op_id)
+
+        has_history = db.execute('SELECT 1 FROM investment_operations WHERE user_id = ? AND holding_id = ? LIMIT 1',
+                                 (user_id, holding['id'])).fetchone()
+        first = rows[0]
+        opening = first['balance'] - (first['amount'] if first['operation'] == 'DEPOSIT' else -first['amount'])
+        opening_id = f"{first['id_transaction']}_opening"
+        if not has_history and opening > 0 and opening_id not in existing_ops:
+            book(opening_id, 'deposit', opening, first['date'], 'Revolut fund balance before its first exported movement')
+            created += 1
+
+        last_of_day = {row['date']: row['id_transaction'] for row in rows}
+        for row in rows:
+            if row['id_transaction'] in existing_ops:
+                skipped += 1
+            else:
+                book(row['id_transaction'], 'deposit' if row['operation'] == 'DEPOSIT' else 'withdrawal',
+                     row['amount'], row['date'], 'Revolut money-market fund')
+                created += 1
+            # A day's balance is booked after its last movement.
+            if last_of_day[row['date']] == row['id_transaction'] and not db.execute(
+                'SELECT 1 FROM investment_valuations WHERE user_id = ? AND holding_id = ? AND valuation_date = ?',
+                (user_id, holding['id'], row['date']),
+            ).fetchone():
+                current = db.execute('SELECT * FROM investment_holdings WHERE id = ?', (holding['id'],)).fetchone()
+                apply_mintos_evolution(db, user_id, current, row['date'], row['balance'], note='Revolut fund balance')
+    return created, skipped, holdings_created
 
 
 def get_tr_holding(db, user_id, investment_account_id, row, create):
@@ -5638,17 +5825,18 @@ def parse_bank_import_settings_from_form(source):
             account_id = form.get(f'account_{currency}', type=int)
             if account_id:
                 currency_accounts[currency] = account_id
-        return {
+        settings = {
             'currency_accounts': currency_accounts,
             'enabled_currencies': enabled_currencies,
             'from_date': from_date,
             'transfer_patterns': transfer_patterns,
         }
-    settings = {
-        'account_id': form.get('account_id', type=int),
-        'from_date': from_date,
-        'transfer_patterns': transfer_patterns,
-    }
+    else:
+        settings = {
+            'account_id': form.get('account_id', type=int),
+            'from_date': from_date,
+            'transfer_patterns': transfer_patterns,
+        }
     if config['investments']:
         settings['investment_account_id'] = form.get('investment_account_id', type=int)
         settings['create_investments'] = form.get('create_investments') == 'on'
@@ -5686,20 +5874,20 @@ def validate_bank_import_settings(db, user_id, source, settings):
         if not settings['account_id']:
             return f"Select a target account for {config['label']}."
         account_ids.add(settings['account_id'])
-        if config['investments']:
-            try:
-                settings['investment_account_id'] = int(settings.get('investment_account_id') or 0) or None
-            except (TypeError, ValueError):
+    if config['investments']:
+        try:
+            settings['investment_account_id'] = int(settings.get('investment_account_id') or 0) or None
+        except (TypeError, ValueError):
+            return 'Invalid investment account selected.'
+        settings['create_investments'] = bool(settings.get('create_investments'))
+        if settings['create_investments']:
+            if not settings['investment_account_id']:
+                return 'Select an investment account or disable investment creation.'
+            valid_investment_ids = {acc['id'] for acc in get_investment_accounts(db, user_id)}
+            if settings['investment_account_id'] not in valid_investment_ids:
                 return 'Invalid investment account selected.'
-            settings['create_investments'] = bool(settings.get('create_investments'))
-            if settings['create_investments']:
-                if not settings['investment_account_id']:
-                    return 'Select an investment account or disable investment creation.'
-                valid_investment_ids = {acc['id'] for acc in get_investment_accounts(db, user_id)}
-                if settings['investment_account_id'] not in valid_investment_ids:
-                    return 'Invalid investment account selected.'
-        else:
-            settings['create_investments'] = False
+    else:
+        settings['create_investments'] = False
 
     if account_ids:
         placeholders = ','.join('?' for _ in account_ids)
@@ -5743,6 +5931,9 @@ def build_bank_import_context(db, user_id):
             'extensions': config['extensions'],
             'multi_currency': config['multi_currency'],
             'investments': config['investments'],
+            'investments_default': config.get('investments_default', True),
+            'investments_label': config.get(
+                'investments_label', 'Also create investment operations (settled BUY rows with shares & price)'),
             'archived': config.get('archived', False),
             'open_banking': bool(config.get('open_banking')),
             'files': list_bank_import_files(source),
@@ -5873,7 +6064,30 @@ def run_bank_import(db, user_id, source, settings):
     imported, updated, migrated, errors = upsert_bank_transactions(db, user_id, plan['rows'])
 
     ops_created = ops_skipped = holdings_created = ops_unapplied = 0
-    if plan['investment_plan']:
+    if plan['investment_plan'] and source == 'revolut':
+        ops_created, ops_skipped, holdings_created = import_revolut_fund_ops(
+            db, user_id, plan['investment_plan']['account_id'], plan['investment_plan']['rows']
+        )
+        # Fund-pocket legs imported as cash before investments were on are now the
+        # holding's deposits and withdrawals: they leave the cash account.
+        fund_ids = [row['id_transaction'] for row in plan['investment_plan']['rows']]
+        mapped = list((settings.get('currency_accounts') or {}).values())
+        for start in range(0, len(fund_ids) if mapped else 0, 500):
+            chunk = fund_ids[start:start + 500]
+            moved = [row['id'] for row in db.execute(
+                f'''SELECT id FROM transactions
+                    WHERE user_id = ? AND transaction_type = 'transfer'
+                      AND account_id IN ({','.join('?' for _ in mapped)})
+                      AND id_transaction IN ({','.join('?' for _ in chunk)})''',
+                (user_id, *mapped, *chunk),
+            ).fetchall()]
+            if moved:
+                marks = ','.join('?' for _ in moved)
+                # The current-account legs stay: they are the money leaving cash.
+                db.execute(f'UPDATE transactions SET transfer_peer_id = NULL WHERE user_id = ? AND transfer_peer_id IN ({marks})',
+                           (user_id, *moved))
+                db.execute(f'DELETE FROM transactions WHERE user_id = ? AND id IN ({marks})', (user_id, *moved))
+    elif plan['investment_plan']:
         ops_created, ops_skipped, holdings_created, ops_unapplied = import_tr_investment_ops(
             db, user_id, plan['investment_plan']['account_id'], plan['investment_plan']['rows']
         )

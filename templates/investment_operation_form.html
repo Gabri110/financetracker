@@ -28,7 +28,8 @@
                                 <option value="buy">Buy</option>
                                 <option value="sell">Sell</option>
                                 <option value="dividend">Dividend</option>
-                                <option value="deposit">Deposit (Mintos)</option>
+                                <option value="deposit">Deposit (Mintos, money market)</option>
+                                <option value="withdrawal">Withdrawal (Mintos, money market)</option>
                             </select>
                         </div>
                     </div>
@@ -133,18 +134,20 @@
     }
 
     function syncAutoAmount() {
-        const isDeposit = operationType.value === 'deposit';
+        const isFlow = operationType.value === 'deposit' || operationType.value === 'withdrawal';
         const isDividend = operationType.value === 'dividend';
 
-        if (isDeposit) {
+        if (isFlow) {
             tradeInputs.style.display = 'flex';
             quantityWrapper.style.display = 'none';
             priceWrapper.style.display = 'none';
             amountWrapper.className = 'col-md-12 mb-3';
             amountInput.readOnly = false;
             amountInput.classList.remove('bg-light');
-            amountHint.textContent = 'Enter the deposited amount for Mintos.';
-            holdingHelp.textContent = 'Deposit is only for Mintos Lending holdings and records money added to the account.';
+            amountHint.textContent = operationType.value === 'deposit'
+                ? 'Enter the amount put in.'
+                : 'Enter the amount taken out.';
+            holdingHelp.textContent = 'For Mintos Lending and Money Market Fund holdings: money moved in or out.';
             return;
         }
 
@@ -176,8 +179,10 @@
     function syncDividendState() {
         reinvestWrapper.style.display = operationType.value === 'dividend' ? 'block' : 'none';
 
-        if (operationType.value === 'deposit' && selectedHoldingClass() && selectedHoldingClass() !== 'Mintos Lending') {
-            holdingHelp.textContent = 'Select a Mintos Lending holding for deposit operations.';
+        const totalValueClasses = ['Mintos Lending', 'Money Market Fund'];
+        if ((operationType.value === 'deposit' || operationType.value === 'withdrawal')
+                && selectedHoldingClass() && !totalValueClasses.includes(selectedHoldingClass())) {
+            holdingHelp.textContent = 'Select a Mintos Lending or Money Market Fund holding.';
         }
         syncAutoAmount();
     }

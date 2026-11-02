@@ -5,7 +5,7 @@ from decimal import Decimal
 import pytest
 
 import app as ft
-from tests.helpers import add_operation, make_holding, make_investment_account, write_xlsx
+from tests.helpers import add_operation, make_account, make_holding, make_investment_account, write_xlsx
 
 YEAR = datetime.now().year
 
@@ -361,3 +361,70 @@ def test_editing_an_if_holding_keeps_the_ticker_the_form_hides(client, db, user_
     })
     row = db.execute('SELECT ticker, isin FROM investment_holdings WHERE id = ?', (holding_id,)).fetchone()
     assert (row['ticker'], row['isin']) == ('FUND', 'IE0000000IF2')
+
+
+def test_money_market_fund_return_counts_withdrawals_and_shows_a_percentage(client, db, user_id):
+    account_id = make_investment_account(db, user_id)
+    holding_id = make_holding(db, user_id, account_id, 'Money Market Fund', 1, 0, 0, name='Fund EUR')
+    for operation_type, amount, day in (('deposit', '1000', '01-10'), ('withdrawal', '400', '03-01')):
+        client.post('/investments/operations/add', data={
+            'account_id': account_id, 'holding_id': holding_id, 'operation_type': operation_type,
+            'quantity': '0', 'price_per_unit': '0', 'amount': amount, 'currency': 'EUR',
+            'operation_date': f'{YEAR}-{day}',
+        })
+    row = db.execute('SELECT quantity, avg_cost, current_price FROM investment_holdings WHERE id = ?',
+                     (holding_id,)).fetchone()
+    assert (row['quantity'], row['avg_cost'], row['current_price']) == (1, 600, 600)
+
+    client.post('/investments/evolution/add', data={
+        'holding_id': holding_id, 'valuation_date': f'{YEAR}-04-01', 'total_value': '612',
+    })
+    item = dashboard_item(db, user_id, holding_id)
+    assert item['total_return_abs_base'] == pytest.approx(12)
+    assert item['total_return_pct'] == pytest.approx(2)
+    assert valuation_returns(db, holding_id) == [12]
+
+
+def test_a_holding_linked_to_a_cash_account_earns_its_interest(client, db, user_id):
+    # A 3% current account: value = its balance, return = the interest booked there.
+    account_id = make_investment_account(db, user_id)
+    cash_id = make_account(db, user_id, 'Bank 3%')
+    interest_id = db.execute(
+        "INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Intereses', 'income')", (user_id,),
+    ).lastrowid
+    for amount, category, day in ((1000, None, f'{YEAR - 1}-12-01'), (5, interest_id, f'{YEAR - 1}-12-31'),
+                                  (2.5, interest_id, f'{YEAR}-01-31')):
+        db.execute(
+            '''INSERT INTO transactions (user_id, account_id, category_id, transaction_type, amount, date)
+               VALUES (?, ?, ?, 'income', ?, ?)''',
+            (user_id, cash_id, category, amount, day),
+        )
+    db.commit()
+    client.post('/investments/holdings/add', data={
+        'account_id': account_id, 'asset_name': 'Bank 3%', 'asset_class': 'Cash', 'ticker': '',
+        'quantity': '0', 'avg_cost': '0', 'current_price': '0', 'currency': 'EUR',
+        'linked_account_id': cash_id, 'linked_category_id': interest_id,
+    })
+    holding_id = db.execute("SELECT id FROM investment_holdings WHERE asset_name = 'Bank 3%'").fetchone()[0]
+
+    item = dashboard_item(db, user_id, holding_id)
+    assert (item['current_value_base'], item['invested_value_base']) == (1007.5, 1000)
+    assert item['total_return_abs_base'] == pytest.approx(7.5)
+    assert item['total_return_pct'] == pytest.approx(0.75)
+    assert item['ytd_return_base'] == pytest.approx(2.5)
+
+
+def test_holding_link_ignores_accounts_and_categories_that_dont_fit(client, db, user_id):
+    account_id = make_investment_account(db, user_id)
+    expense_id = db.execute(
+        "INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Food', 'expense')", (user_id,),
+    ).lastrowid
+    db.commit()
+    client.post('/investments/holdings/add', data={
+        'account_id': account_id, 'asset_name': 'Odd link', 'asset_class': 'Cash', 'ticker': '',
+        'quantity': '0', 'avg_cost': '0', 'current_price': '0', 'currency': 'EUR',
+        'linked_account_id': account_id, 'linked_category_id': expense_id,  # an investment account, an expense
+    })
+    row = db.execute("SELECT linked_account_id, linked_category_id FROM investment_holdings WHERE asset_name = 'Odd link'"
+                     ).fetchone()
+    assert (row['linked_account_id'], row['linked_category_id']) == (None, None)

@@ -85,6 +85,33 @@ def test_parse_revolut_csv():
     assert rows['rev_l4']['description'] == 'Shop | gift'
 
 
+def test_parse_revolut_csv_books_credit_card_repayments_as_spending():
+    # The card's purchases aren't exported, only the repayment pair into the CREDIT
+    # pocket: the current-account leg becomes the spending, the card leg is dropped.
+    headers = REVOLUT_HEADERS + ['account_type']
+    text = csv_text(headers, [
+        ['c1', 'c1a', 'TRANSFER', 'COMPLETED', '', '2026-03-28T10:00:00', '', 'To EUR', '-5486', '', 'EUR',
+         'transfers', '', '', '', 'CURRENT'],
+        ['c1', 'c1b', 'TRANSFER', 'COMPLETED', '', '2026-03-28T10:00:00', '', 'From EUR', '5486', '', 'EUR',
+         'transfers', '', '', '', 'CREDIT'],
+        ['v1', 'v1a', 'TRANSFER', 'COMPLETED', '', '2026-03-29T10:00:00', '', 'To pocket', '-1000', '', 'EUR',
+         'transfers', '', '', '', 'CURRENT'],
+        ['v1', 'v1b', 'TRANSFER', 'COMPLETED', '', '2026-03-29T10:00:00', '', 'From EUR', '1000', '', 'EUR',
+         'transfers', '', '', '', 'SAVINGS'],
+    ])
+    result = ft.parse_revolut_csv(text)
+    rows = {row['id_transaction']: row for row in result['rows']}
+
+    assert result['skipped'] == {'CREDIT_CARD_POCKET': 1}
+    assert set(rows) == {'rev_c1a', 'rev_v1a', 'rev_v1b'}
+    repayment = rows['rev_c1a']
+    assert (repayment['transaction_type'], repayment['amount']) == ('expense', Decimal('-54.86'))
+    assert (repayment['description'], repayment['payee'], repayment['category_text']) == (
+        ft.REVOLUT_CREDIT_REPAYMENT_TEXT, 'Revolut', '')
+    # A move to a savings pocket is still an internal transfer.
+    assert rows['rev_v1a']['transaction_type'] == rows['rev_v1b']['transaction_type'] == 'transfer'
+
+
 # --- Trade Republic -------------------------------------------------------------
 
 TR_HEADERS = ['id_transaction', 'date', 'type', 'amount', 'currency', 'category', 'description',
