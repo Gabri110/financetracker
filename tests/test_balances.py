@@ -8,7 +8,7 @@ from decimal import Decimal
 import pytest
 
 import app as ft
-from tests.helpers import make_account
+from tests.helpers import make_account, make_investment_account
 
 
 def balance(db, user_id, account_id):
@@ -306,3 +306,25 @@ def test_hidden_account_is_left_off_the_dashboard(client, db, user_id):
     assert 'Visible Bank' in page
     assert 'Old Bank' not in page
     assert 'Old Bank' in client.get('/accounts').get_data(as_text=True)
+
+
+def test_hidden_accounts_are_listed_last(client, db, user_id):
+    old = make_account(db, user_id, name='Aardvark Old Bank')
+    make_account(db, user_id, name='Zebra Bank')
+    client.post(f'/accounts/{old}/edit', data={
+        'name': 'Aardvark Old Bank', 'account_type': 'checking', 'currency': 'EUR',
+        'opening_balance': '0', 'hidden_from_dashboard': 'on',
+    })
+    page = client.get('/accounts').get_data(as_text=True)
+    assert page.index('Zebra Bank') < page.index('Closed / hidden') < page.index('Aardvark Old Bank')
+
+
+def test_investment_portfolios_only_show_on_investments(client, db, user_id):
+    make_investment_account(db, user_id, name='Broker Portfolio')
+    # An 'investment'-typed account that isn't a portfolio is a cash account like any other.
+    make_account(db, user_id, name='Cash In USD', currency='USD', account_type='investment')
+
+    for path in ('/accounts', '/dashboard'):
+        page = client.get(path).get_data(as_text=True)
+        assert 'Cash In USD' in page and 'Broker Portfolio' not in page, path
+    assert 'Broker Portfolio' in client.get('/investments').get_data(as_text=True)

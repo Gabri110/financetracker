@@ -2477,6 +2477,12 @@ def get_linked_cash_components(db, user_id, holding, year):
     return value, (value - interest).quantize(DECIMAL_MONEY_PLACES), account['currency'], interest_year
 
 
+def is_investment_portfolio(account):
+    """An account that only groups holdings on the Investments page (managed there):
+    its value lives in its holdings, so cash-account lists leave it out."""
+    return account['account_type'] == 'investment' and bool(account['is_investment_dashboard'])
+
+
 def get_investment_accounts(db, user_id):
     return db.execute(
         '''SELECT *
@@ -2955,7 +2961,7 @@ def dashboard():
 
     accounts = [
         acc for acc in get_accounts_with_balances(db, current_user.id)
-        if not acc['hidden_from_dashboard']
+        if not acc['hidden_from_dashboard'] and not is_investment_portfolio(acc)
     ]
 
     # Calculate total balance in user base currency.
@@ -3001,7 +3007,14 @@ def dashboard():
 @login_required
 def accounts():
     db = get_db()
-    return render_template('accounts.html', accounts=get_accounts_with_balances(db, current_user.id))
+    accounts = [
+        acc for acc in get_accounts_with_balances(db, current_user.id)
+        if not is_investment_portfolio(acc)
+    ]
+    # Accounts hidden from the dashboard (closed ones, like the archived banks') go last.
+    return render_template('accounts.html',
+                         accounts=[acc for acc in accounts if not acc['hidden_from_dashboard']],
+                         hidden_accounts=[acc for acc in accounts if acc['hidden_from_dashboard']])
 
 
 @app.route('/accounts/add', methods=['GET', 'POST'])

@@ -3,18 +3,9 @@
 {% block title %}Accounts - Personal Finance{% endblock %}
 
 {% block content %}
-<div class="page-header d-flex justify-content-between align-items-center">
-    <h1><i class="bi bi-bank"></i> Accounts</h1>
-    <a href="{{ url_for('add_account') }}" class="btn btn-primary">
-        <i class="bi bi-plus-lg"></i> Add Account
-    </a>
-</div>
-
-{% if accounts %}
-<div class="row">
-    {% for account in accounts %}
+{% macro account_card(account) %}
     <div class="col-md-6 col-lg-4 mb-4">
-        <div class="card account-card {{ account.account_type }}">
+        <div class="card account-card {{ account.account_type }}{% if account.hidden_from_dashboard %} opacity-75{% endif %}">
             <div class="card-body">
                 <div class="d-flex justify-content-between align-items-start mb-3">
                     <div>
@@ -60,8 +51,30 @@
             </div>
         </div>
     </div>
+{% endmacro %}
+
+<div class="page-header d-flex justify-content-between align-items-center">
+    <h1><i class="bi bi-bank"></i> Accounts</h1>
+    <a href="{{ url_for('add_account') }}" class="btn btn-primary">
+        <i class="bi bi-plus-lg"></i> Add Account
+    </a>
+</div>
+
+{% if accounts or hidden_accounts %}
+<div class="row">
+    {% for account in accounts %}
+    {{ account_card(account) }}
     {% endfor %}
 </div>
+
+{% if hidden_accounts %}
+<h5 class="text-muted mt-2 mb-3"><i class="bi bi-archive"></i> Closed / hidden from the dashboard</h5>
+<div class="row">
+    {% for account in hidden_accounts %}
+    {{ account_card(account) }}
+    {% endfor %}
+</div>
+{% endif %}
 {% else %}
 <div class="card">
     <div class="card-body empty-state">
