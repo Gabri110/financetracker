@@ -680,6 +680,14 @@ def migrate_link_cash_holdings(db):
     add_column_if_missing(db, 'investment_holdings', 'linked_category_id', 'INTEGER')
 
 
+def migrate_hide_archived_accounts(db):
+    """Accounts can be hidden from the dashboard; hide the ones of the archived
+    bank sources (B100, Iberia Cards, MyInvestor), which are no longer used."""
+    add_column_if_missing(db, 'accounts', 'hidden_from_dashboard', 'INTEGER DEFAULT 0')
+    for name in ('B100', 'Iberia Cards', 'MyInvestor'):
+        db.execute('UPDATE accounts SET hidden_from_dashboard = 1 WHERE lower(name) = lower(?)', (name,))
+
+
 MIGRATIONS = [
     migrate_add_late_columns,
     migrate_add_indexes,
@@ -690,6 +698,7 @@ MIGRATIONS = [
     migrate_opening_balances_and_transfer_legs,
     migrate_clear_none_text,
     migrate_link_cash_holdings,
+    migrate_hide_archived_accounts,
 ]
 
 
@@ -2880,7 +2889,10 @@ def dashboard():
     base_currency = get_user_base_currency(current_user.id)
     ensure_daily_rates(db, base_currency)
 
-    accounts = get_accounts_with_balances(db, current_user.id)
+    accounts = [
+        acc for acc in get_accounts_with_balances(db, current_user.id)
+        if not acc['hidden_from_dashboard']
+    ]
 
     # Calculate total balance in user base currency.
     total_balance = sum(
@@ -2972,6 +2984,7 @@ def edit_account(account_id):
         account_type = request.form['account_type']
         currency = normalize_currency(request.form.get('currency') or get_user_base_currency(current_user.id))
         opening_balance = form_amount('opening_balance', 'Opening balance', default=0.0)
+        hidden = 1 if request.form.get('hidden_from_dashboard') == 'on' else 0
         if request.form.get('change_current_balance') == 'on':
             # Reach the balance the bank shows by moving the opening balance; the
             # transactions (and so the reports) stay untouched.
@@ -2984,9 +2997,10 @@ def edit_account(account_id):
             return render_template('account_form.html', account=account, current_balance=current_balance)
 
         db.execute(
-            '''UPDATE accounts SET name = ?, account_type = ?, currency = ?, opening_balance = ?
+            '''UPDATE accounts SET name = ?, account_type = ?, currency = ?, opening_balance = ?,
+                   hidden_from_dashboard = ?
                WHERE id = ? AND user_id = ?''',
-            (name, account_type, currency, round(opening_balance, 2), account_id, current_user.id)
+            (name, account_type, currency, round(opening_balance, 2), hidden, account_id, current_user.id)
         )
         db.commit()
         flash('Account updated successfully!', 'success')

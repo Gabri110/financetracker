@@ -293,3 +293,16 @@ def test_backup_round_trips_opening_balance_and_transfers(client, app, db, user_
         for row in db.execute('SELECT id, name FROM accounts WHERE user_id = ?', (other_id,))
     }
     assert restored == {'Main': 60, 'Savings': 40}
+
+
+def test_hidden_account_is_left_off_the_dashboard(client, db, user_id):
+    make_account(db, user_id, name='Visible Bank')
+    old = make_account(db, user_id, name='Old Bank')
+    client.post(f'/accounts/{old}/edit', data={
+        'name': 'Old Bank', 'account_type': 'checking', 'currency': 'EUR',
+        'opening_balance': '0', 'hidden_from_dashboard': 'on',
+    })
+    page = client.get('/dashboard').get_data(as_text=True)
+    assert 'Visible Bank' in page
+    assert 'Old Bank' not in page
+    assert 'Old Bank' in client.get('/accounts').get_data(as_text=True)
