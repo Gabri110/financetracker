@@ -85,7 +85,7 @@ folders) on the `/data` volume.
 - `savings_destinations`: the period's savings per asset class (buys + deposits - sales - withdrawals
   of the Investments page's holdings); the rest is "Kept as cash", negative when more was invested.
 - `liquidity_in_months`: the Overview's liquidity over the last 12 months' monthly spending without
-  the extraordinary, and over fixed + optimizable alone ("essentials").
+  the extraordinary, over fixed + optimizable alone ("essentials"), and over their monthly income.
 
 ### Imports
 - Bank parsers (`parse_revolut_csv`, `parse_trade_republic_csv`, `parse_b100_csv`,

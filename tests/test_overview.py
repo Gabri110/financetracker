@@ -327,7 +327,7 @@ def test_savings_have_no_shares_when_nothing_was_saved(client, db, user_id):
     assert 'Nothing was saved in this period' in page and 'Negative: money taken out' in page
 
 
-def test_liquidity_in_months_of_usual_and_essential_spending(client, db, user_id):
+def test_liquidity_in_months_of_spending_and_income(client, db, user_id):
     account_id = make_account(db, user_id)
     add_tx(db, user_id, account_id, 'income', 2000, LAST_MONTH)
     add_tx(db, user_id, account_id, 'expense', 600, LAST_MONTH, add_category(db, user_id, 'Rent', 'expense', 'fixed'))
@@ -337,11 +337,15 @@ def test_liquidity_in_months_of_usual_and_essential_spending(client, db, user_id
     add_tx(db, user_id, account_id, 'expense', 1000, LAST_MONTH, add_category(db, user_id, 'Car', 'expense', 'extraordinary'))
     add_tx(db, user_id, account_id, 'income', 6000, CURRENT)  # liquidity: 6,000
 
-    _, split = last_month_split(db, user_id)
-    usual, essential = ft.liquidity_in_months(6000, split)
-    assert (usual, round(essential, 2)) == (6, 6.67)
-    assert ft.liquidity_in_months(6000, ft.income_split(ft.cash_flow_summary([]), [])) == (None, None)
+    summary, split = last_month_split(db, user_id)
+    months = ft.liquidity_in_months(6000, summary, split)
+    assert (months['usual'], round(months['essential'], 2), months['income']) == (6, 6.67, 3)
+    empty = ft.cash_flow_summary([])
+    assert ft.liquidity_in_months(6000, empty, ft.income_split(empty, [])) == {
+        'usual': None, 'essential': None, 'income': None,
+    }
 
     page = client.get('/dashboard').get_data(as_text=True)
-    assert '<strong>6.0 months</strong> <span class="text-muted">of usual spending</span>' in page
-    assert '<strong>6.7</strong> <span class="text-muted">of essentials</span>' in page
+    assert '<div class="fs-4 fw-bold lh-1">6.0</div>\n                    <small class="text-muted text-nowrap"><i class="bi bi-hourglass-split"></i> months of spending' in page
+    assert '<strong class="text-body">6.7</strong> of essentials' in page
+    assert '<div class="fs-4 fw-bold lh-1">3.0</div>\n                    <small class="text-muted text-nowrap"><i class="bi bi-cash-coin"></i> months of income' in page

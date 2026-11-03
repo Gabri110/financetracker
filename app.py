@@ -2486,15 +2486,21 @@ def income_split(summary, expense_categories):
     return parts
 
 
-def liquidity_in_months(liquidity, split):
-    """How many months `liquidity` lasts at an income_split's monthly spending:
-    (usual, essential). Usual spending leaves the extraordinary out; essential is
-    only the ESSENTIAL_EXPENSE_GROUPS. None where that spending isn't positive."""
+def liquidity_in_months(liquidity, summary, split):
+    """`liquidity` in months of a period's averages: {usual, essential, income}.
+    usual and essential: how long it lasts at the income_split's monthly spending,
+    without the extraordinary, and of the ESSENTIAL_EXPENSE_GROUPS alone; income: how
+    many months of the cash_flow_summary's income it is. None where that average
+    isn't positive."""
     spending = {part['key']: part['monthly_avg'] for part in split if part['key'] != 'saved'}
     usual = sum(avg for key, avg in spending.items() if key != 'extraordinary')
     essential = sum(spending[key] for key in ESSENTIAL_EXPENSE_GROUPS)
-    return (liquidity / usual if usual > 0 else None,
-            liquidity / essential if essential > 0 else None)
+    income = summary['avg_income']
+    return {
+        'usual': liquidity / usual if usual > 0 else None,
+        'essential': liquidity / essential if essential > 0 else None,
+        'income': liquidity / income if income > 0 else None,
+    }
 
 
 def savings_destinations(db, user_id, base_currency, months, savings):
@@ -3399,7 +3405,7 @@ def dashboard():
                            this_month=this_month,
                            spending=spending,
                            split=split,
-                           liquidity_months=liquidity_in_months(cash_balance, split),
+                           liquidity_months=liquidity_in_months(cash_balance, year_summary, split),
                            savings=savings_destinations(db, uid, base_currency, period['months'],
                                                         year_summary['savings']),
                            investments=investment_data,

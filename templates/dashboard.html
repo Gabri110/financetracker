@@ -31,12 +31,19 @@
                 No cash accounts yet
                 {% endfor %}
             </small>
-            {% set usual_months, essential_months = liquidity_months %}
-            {% if usual_months is not none %}
-            <div class="small mt-2" title="Liquidity divided by your average monthly spending over the {{ period.label | lower }}, without extraordinary spending; essentials are fixed + optimizable spending.">
-                <i class="bi bi-hourglass-split text-muted"></i>
-                <strong>{{ '%.1f' % usual_months }} months</strong> <span class="text-muted">of usual spending</span>
-                {% if essential_months is not none %}&middot; <strong>{{ '%.1f' % essential_months }}</strong> <span class="text-muted">of essentials</span>{% endif %}
+            {% if liquidity_months.usual is not none or liquidity_months.income is not none %}
+            <div class="d-flex gap-4 mt-3 pt-2 border-top">
+                <div title="Liquidity divided by your average monthly spending over the {{ period.label | lower }}, without extraordinary spending; essentials are fixed + optimizable spending.">
+                    <div class="fs-4 fw-bold lh-1">{% if liquidity_months.usual is none %}n/a{% else %}{{ '%.1f' % liquidity_months.usual }}{% endif %}</div>
+                    <small class="text-muted text-nowrap"><i class="bi bi-hourglass-split"></i> months of spending</small>
+                    {% if liquidity_months.essential is not none %}
+                    <small class="text-muted d-block text-nowrap"><strong class="text-body">{{ '%.1f' % liquidity_months.essential }}</strong> of essentials</small>
+                    {% endif %}
+                </div>
+                <div title="Liquidity divided by your average monthly income over the {{ period.label | lower }}.">
+                    <div class="fs-4 fw-bold lh-1">{% if liquidity_months.income is none %}n/a{% else %}{{ '%.1f' % liquidity_months.income }}{% endif %}</div>
+                    <small class="text-muted text-nowrap"><i class="bi bi-cash-coin"></i> months of income</small>
+                </div>
             </div>
             {% endif %}
         </div>
