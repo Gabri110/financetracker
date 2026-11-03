@@ -1,4 +1,5 @@
 """Investment returns: no double counting, correct evolution baselines, trade prices."""
+import json
 from datetime import datetime
 from decimal import Decimal
 
@@ -88,7 +89,8 @@ def test_an_older_mintos_statement_does_not_add_its_deposits_to_a_newer_value(cl
     with ft.app.test_request_context():
         connection = ft.get_db()
         ft.import_mintos_statement(connection, user_id, holding, {
-            'deposits': [{'id_transaction': 'mintos_d1', 'amount': Decimal('100.00'), 'date': f'{YEAR}-08-15'}],
+            'flows': [{'id_transaction': 'mintos_d1', 'operation_type': 'deposit',
+                       'amount': Decimal('100.00'), 'date': f'{YEAR}-08-15'}],
             'current_total_value': Decimal('1080.00'),
             'statement_end_date': f'{YEAR}-09-01',
         })
@@ -299,6 +301,34 @@ def test_mintos_latest_statement_is_chosen_by_date_not_name(app, db, user_id, tm
 
     assert plan['statement_end_date'] == '2026-08-01'
     assert plan['current_total_value'] == Decimal('103.00')
+
+
+def test_mintos_withdrawals_and_bonuses_move_cost_and_value(client, db, user_id, tmp_path):
+    write_xlsx(tmp_path / 'raw' / 'mintos' / 'Mintos 03_11_2026.xlsx', [
+        ['Date', 'Transaction Type', 'Amount', 'Currency'],
+        [datetime(2026, 5, 11), 'Deposits', 1000, 'EUR'],
+        [datetime(2026, 5, 16), 'Investment', -800, 'EUR'],
+        [datetime(2026, 8, 14), 'Bonus', 25, 'EUR'],
+        [datetime(2026, 9, 1), 'Interest received', 10, 'EUR'],
+        [datetime(2026, 10, 12), 'Withdrawal', -100, 'EUR'],
+    ])
+    account_id = make_investment_account(db, user_id)
+
+    preview = client.post('/import/mintos/preview', data={'account_id': account_id, 'create_holding': 'on'})
+    assert b'Withdrawals (cost basis)' in preview.data
+    assert b'rows skipped' not in preview.data
+    for _ in range(2):  # importing the same statement again changes nothing
+        client.post('/import/mintos/confirm', data={
+            'settings_json': json.dumps({'account_id': account_id, 'create_holding': True}),
+        })
+
+    holding = db.execute('SELECT id, avg_cost, current_price FROM investment_holdings').fetchone()
+    # 900 still in, worth that plus the bonus and the interest.
+    assert (holding['avg_cost'], holding['current_price']) == (pytest.approx(900), pytest.approx(935))
+    assert [tuple(row) for row in db.execute(
+        'SELECT operation_type, amount, operation_date FROM investment_operations ORDER BY operation_date'
+    )] == [('deposit', 1000, '2026-05-11'), ('withdrawal', 100, '2026-10-12')]
+    assert valuation_returns(db, holding['id']) == [pytest.approx(35)]
 
 
 def test_a_trade_without_a_rate_is_refused(client, db, user_id):

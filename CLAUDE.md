@@ -121,6 +121,10 @@ folders) on the `/data` volume.
   pockets import this way (`import_revolut_fund_ops`, valued at the pocket's running balance;
   a holding valued by hand until then has its typed-in amounts replaced). Their return % is
   on the average money invested (`get_average_invested_capital`, Modified Dietz), not today's balance.
+- Mintos statements (`parse_mintos_xlsx`, every file in `data/raw/mintos/`, the newest sets the
+  value): Deposits/Withdrawal rows become deposit/withdrawal operations; the value is deposits -
+  withdrawals + earnings (interest and bonuses, less tax and fees), summed unrounded since
+  interest comes in fractions of a cent.
 - A holding with `linked_account_id` mirrors a cash account (e.g. a 3% current account): its
   value is that account's balance and its return the income in `linked_category_id`
   (`get_linked_cash_components`), plus its own dividend operations. Its % is on the account's
@@ -128,7 +132,7 @@ folders) on the `/data` volume.
 - `LIQUID_ASSET_CLASSES` (Money Market Fund) are liquidity too: the overview's Liquidity and
   Cash accounts include them, they stay investments everywhere else, and net worth counts
   them once (like a linked cash account).
-- See `ROADMAP.md` for known gaps (transfers, refunds, Mintos withdrawals).
+- See `ROADMAP.md` for known gaps (transfers, refunds).
 
 ### Bank import & Sync page
 - File importers: `BANK_IMPORT_SOURCES` + `BANK_IMPORT_PARSERS` in `app.py`; files live in

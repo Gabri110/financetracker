@@ -97,10 +97,9 @@ investments dashboard.
   quantity within 3 days is skipped (switches recorded manually before this existed). Still open: sells imported after the fact use today's average cost;
   a switch names its funds without ISINs, so a fund no fetched trade identifies is matched by
   name and only gets its ISIN from the next TR portfolio check.
-- Mintos: withdrawals and other unknown transaction types are skipped by `parse_mintos_xlsx`,
-  so value is overstated and cost basis never decreases. The current Mintos holding's stored
-  valuation returns are off by roughly the withdrawn amount (totals and YTD are now derived
-  from value − cost and valuations, so they are not affected).
+- Mintos (2026-11): withdrawals are booked as withdrawal operations (cost basis and value go
+  down) and bonuses count as return. Transaction types `parse_mintos_xlsx` doesn't know are
+  still skipped; the import preview lists them.
 - YTD for market-priced holdings only counts dividends + realized gains (price movement since
   1 January is not captured without year-start snapshots).
 - Historical FX: one current rate per currency pair, so old months and cost bases are

@@ -22,8 +22,8 @@
             <div class="card-header"><i class="bi bi-bank"></i> Mintos statement</div>
             <div class="card-body">
                 <p class="text-muted small">
-                    Deposits become the cost basis of your <strong>Mintos Lending</strong> holding; the
-                    current total value (deposits + net interest) is booked as an evolution. Export the
+                    Deposits and withdrawals move the cost basis of your <strong>Mintos Lending</strong> holding;
+                    the current total value (deposits − withdrawals + net earnings) is booked as an evolution. Export the
                     <strong>full</strong> account statement (Investors Account Statement) — partial exports
                     would understate totals. Re-importing the same export is safe.
                 </p>
@@ -95,19 +95,21 @@
                 {% if preview.partial_warning %}
                 <div class="alert alert-warning small">
                     <i class="bi bi-exclamation-triangle"></i>
-                    One export looks date-windowed (its "Date from" is later than another's). Mintos import
+                    One export looks date-windowed (it starts later than another one). Mintos import
                     expects the full account statement; totals may be understated.
                 </div>
                 {% endif %}
 
                 <table class="table table-sm small">
                     <tbody>
-                        <tr><th>Deposits (cost basis)</th>
-                            <td>{{ format_currency(preview.total_deposits, preview.currency) }}
-                                — <strong>{{ preview.new_deposit_count }}</strong> new
-                                ({{ format_currency(preview.new_deposit_total, preview.currency) }}),
-                                {{ preview.existing_deposit_count }} already imported</td></tr>
-                        <tr><th>Net earnings (interest + fees − tax)</th>
+                        {% for movement in preview.movements %}
+                        <tr><th>{{ movement.label }} (cost basis)</th>
+                            <td>{{ format_currency(movement.total, preview.currency) }}
+                                — <strong>{{ movement.new_count }}</strong> new
+                                ({{ format_currency(movement.new_total, preview.currency) }}),
+                                {{ movement.existing_count }} already imported</td></tr>
+                        {% endfor %}
+                        <tr><th>Net earnings (interest + bonuses − tax and fees)</th>
                             <td>{{ format_currency(preview.net_earnings, preview.currency) }}</td></tr>
                         <tr><th>Current total value</th>
                             <td><strong>{{ format_currency(preview.current_total_value, preview.currency) }}</strong></td></tr>
@@ -123,7 +125,7 @@
 
                 <ul class="small mb-3">
                     {% for file in preview.files %}
-                    <li><code>{{ file.name }}</code>: {{ file.row_count }} rows, {{ file.deposits }} deposit(s)</li>
+                    <li><code>{{ file.name }}</code>: {{ file.row_count }} rows, {{ file.flows }} deposit(s) or withdrawal(s)</li>
                     {% endfor %}
                     <li>Row buckets:
                         {% for bucket, count in preview.bucket_counts.items() %}{{ bucket }}={{ count }}{% if not loop.last %}, {% endif %}{% endfor %}</li>

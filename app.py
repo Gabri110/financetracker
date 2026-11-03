@@ -333,21 +333,26 @@ TRADE_REPUBLIC_ASSET_CLASS_MAP = {
     'PRIVATE_FUND': 'Private Equity Fund',
 }
 # Mintos statements (data/raw/mintos/*.xlsx) are imported into the single
-# 'Mintos Lending' holding: external deposits become cost basis, and the current
-# total value (deposits + net earnings) is booked via an evolution valuation.
+# 'Mintos Lending' holding: external deposits and withdrawals move the cost basis,
+# and the current total value (deposits - withdrawals + net earnings) is booked via
+# an evolution valuation.
 MINTOS_FOLDER = os.path.join(RAW_DATA_DIR, 'mintos')
 MINTOS_EXTENSIONS = ('.xlsx',)
 MINTOS_DEPOSIT_TYPES = {'deposits', 'investors card deposits'}
+MINTOS_WITHDRAWAL_TYPES = {'withdrawal'}
 MINTOS_INTERNAL_TYPES = {
     'investment',
     'secondary market transactions (buy)',
     'principal received',
     'principal received from loan repurchase',
 }
+# Bonuses are money Mintos adds, not money put in: part of the return.
 MINTOS_EARNING_TYPES = {
     'interest received',
     'interest received from loan repurchase',
+    'interest received from pending payments',
     'late fees received',
+    'bonus',
 }
 MINTOS_COST_TYPES = {'tax withholding', 'mintos core fee'}
 STOOQ_QUOTE_URL = 'https://stooq.com/q/l/?s={symbol}&f=sd2t2ohlcv&h&e=csv'
@@ -4345,7 +4350,7 @@ def apply_total_value_flow(db, user_id, holding, operation_type, amount, operati
     """Move money into ('deposit') or out of ('withdrawal') a total-value holding:
     what's invested changes by the amount, and so does the value unless the flow is
     dated on or before the newest valuation (then that value already includes it,
-    the same rule as import_mintos_statement). The caller records the operation."""
+    the same rule as get_net_contributions). The caller records the operation."""
     sign = Decimal(1) if operation_type == 'deposit' else Decimal(-1)
     current = db.execute('SELECT avg_cost, current_price FROM investment_holdings WHERE id = ? AND user_id = ?',
                          (holding['id'], user_id)).fetchone()
@@ -5571,9 +5576,11 @@ def parse_iberia_cards_xlsx(path):
 
 
 def parse_mintos_xlsx(path):
-    """Aggregate a Mintos 'Investors Account Statement' export. Deposits are
-    classified for cost basis; earnings/costs net into the gain; internal moves
-    (cash<->loans) only shift allocation. Assumes a full-history export."""
+    """Aggregate a Mintos 'Investors Account Statement' export. Deposits and
+    withdrawals are the money moved in and out (cost basis); earnings/costs net into
+    the gain; internal moves (cash<->loans) only shift allocation. Interest comes in
+    fractions of a cent, so amounts are summed as exported and rounded once.
+    Assumes a full-history export."""
     worksheet = load_xlsx_worksheet(path)
     rows = list(worksheet.iter_rows(values_only=True))
     skipped = defaultdict(int)
@@ -5581,13 +5588,14 @@ def parse_mintos_xlsx(path):
         'currency': 'EUR',
         'statement_end_date': '',
         'date_from': '',
-        'deposits': [],
+        'flows': [],
         'total_deposits': Decimal('0'),
+        'total_withdrawals': Decimal('0'),
         'net_earnings': Decimal('0'),
         'cash_balance': Decimal('0'),
         'outstanding_principal': Decimal('0'),
         'current_total_value': Decimal('0'),
-        'bucket_counts': {'external_deposit': 0, 'internal': 0, 'earning': 0, 'cost': 0},
+        'bucket_counts': {'external_deposit': 0, 'external_withdrawal': 0, 'internal': 0, 'earning': 0, 'cost': 0},
         'skipped': {},
     }
     if not rows:
@@ -5602,7 +5610,6 @@ def parse_mintos_xlsx(path):
     idx_type = col('Transaction Type')
     idx_amount = col('Amount')
     idx_currency = col('Currency')
-    idx_from = col('Date from')
     if idx_date is None or idx_type is None or idx_amount is None:
         skipped['BAD_HEADER'] += 1
         result['skipped'] = dict(skipped)
@@ -5610,7 +5617,7 @@ def parse_mintos_xlsx(path):
 
     occurrences = defaultdict(int)
     currencies = set()
-    max_date = ''
+    min_date = max_date = ''
     internal_sum = Decimal('0')
     for raw_row in rows[1:]:
         cells = list(raw_row) + [None] * (len(header) + 1)
@@ -5623,7 +5630,7 @@ def parse_mintos_xlsx(path):
             skipped['NO_DATE'] += 1
             continue
         try:
-            amount = Decimal(str(raw_amount if raw_amount is not None else '0')).quantize(Decimal('0.01'))
+            amount = Decimal(str(raw_amount if raw_amount is not None else '0'))
         except InvalidOperation:
             skipped['BAD_AMOUNT'] += 1
             continue
@@ -5634,18 +5641,23 @@ def parse_mintos_xlsx(path):
             currencies.add(str(cells[idx_currency]).strip().upper())
         if date > max_date:
             max_date = date
+        if not min_date or date < min_date:
+            min_date = date
 
-        if op_key in MINTOS_DEPOSIT_TYPES:
-            result['bucket_counts']['external_deposit'] += 1
+        if op_key in MINTOS_DEPOSIT_TYPES or op_key in MINTOS_WITHDRAWAL_TYPES:
+            operation_type = 'deposit' if op_key in MINTOS_DEPOSIT_TYPES else 'withdrawal'
+            amount = amount.quantize(Decimal('0.01'))  # whole cents; the id is built from it
+            result['bucket_counts'][f'external_{operation_type}'] += 1
             occ_key = (date, op_key, str(amount))
             occurrences[occ_key] += 1
-            result['deposits'].append({
+            result['flows'].append({
                 'id_transaction': synthetic_bank_id('mintos', date, op_key, str(amount), occurrences[occ_key]),
                 'date': date,
-                'amount': amount,
+                'operation_type': operation_type,
+                'amount': abs(amount),
                 'type': op_type,
             })
-            result['total_deposits'] += amount
+            result[f'total_{operation_type}s'] += abs(amount)
         elif op_key in MINTOS_INTERNAL_TYPES:
             result['bucket_counts']['internal'] += 1
             internal_sum += amount
@@ -5661,12 +5673,16 @@ def parse_mintos_xlsx(path):
 
         result['cash_balance'] += amount
 
+    # The statement's own span: newer exports have no 'Date from' column, and in
+    # older ones it was the requested window, not the first movement.
+    result['date_from'] = min_date
     result['statement_end_date'] = max_date
-    if idx_from is not None and len(rows) > 1:
-        first_from = rows[1][idx_from]
-        result['date_from'] = first_from.strftime('%Y-%m-%d') if isinstance(first_from, datetime) else str(first_from or '')[:10]
+    result['net_earnings'] = result['net_earnings'].quantize(Decimal('0.01'))
+    result['cash_balance'] = result['cash_balance'].quantize(Decimal('0.01'))
     result['outstanding_principal'] = (-internal_sum).quantize(Decimal('0.01'))
-    result['current_total_value'] = (result['total_deposits'] + result['net_earnings']).quantize(Decimal('0.01'))
+    result['current_total_value'] = (
+        result['total_deposits'] - result['total_withdrawals'] + result['net_earnings']
+    ).quantize(Decimal('0.01'))
     if len(currencies) == 1:
         result['currency'] = currencies.pop()
     elif len(currencies) > 1:
@@ -5709,10 +5725,11 @@ def list_mintos_files():
 
 def build_mintos_import_plan(db, user_id, account_id, holding_id, create_holding):
     """Parse and merge every Mintos export, resolve the target holding, and work
-    out the deposits to add and the total value to book. Shared by preview and
-    confirm. Assumes each file is a full-history export (Date from ~ inception)."""
+    out the deposits and withdrawals to add and the total value to book. Shared by
+    preview and confirm. Assumes each file is a full-history export (from the
+    account's first movement)."""
     files = list_mintos_files()
-    merged_deposits = {}
+    merged_flows = {}
     skipped = defaultdict(int)
     file_summaries = []
     latest = None
@@ -5724,14 +5741,14 @@ def build_mintos_import_plan(db, user_id, account_id, holding_id, create_holding
             parsed = parse_mintos_xlsx(path)
         except Exception as exc:
             raise ValueError(f'Could not read {name}: {exc}')
-        for dep in parsed['deposits']:
-            merged_deposits[dep['id_transaction']] = dep
+        for flow in parsed['flows']:
+            merged_flows[flow['id_transaction']] = flow
         for state, count in parsed['skipped'].items():
             skipped[state] += count
         file_summaries.append({
             'name': name,
             'row_count': sum(parsed['bucket_counts'].values()),
-            'deposits': len(parsed['deposits']),
+            'flows': len(parsed['flows']),
         })
         # The statement reaching the latest date is authoritative (file names are
         # DD_MM_YYYY, so name order is not date order).
@@ -5757,16 +5774,29 @@ def build_mintos_import_plan(db, user_id, account_id, holding_id, create_holding
             (user_id,),
         ).fetchall()
     }
-    deposits = sorted(merged_deposits.values(), key=lambda d: (d['date'], d['id_transaction']))
-    new_deposits = [d for d in deposits if d['id_transaction'] not in existing_op_ids]
-    new_deposit_total = sum((d['amount'] for d in new_deposits), Decimal('0')).quantize(DECIMAL_MONEY_PLACES)
+    flows = sorted(merged_flows.values(), key=lambda f: (f['date'], f['id_transaction']))
+    new_flows = [f for f in flows if f['id_transaction'] not in existing_op_ids]
+    new_flow_total = sum(
+        (f['amount'] if f['operation_type'] == 'deposit' else -f['amount'] for f in new_flows), Decimal('0')
+    ).quantize(DECIMAL_MONEY_PLACES)
+    movements = []
+    for operation_type, label in (('deposit', 'Deposits'), ('withdrawal', 'Withdrawals')):
+        of_type = [f for f in flows if f['operation_type'] == operation_type]
+        new = [f for f in of_type if f['id_transaction'] not in existing_op_ids]
+        movements.append({
+            'label': label,
+            'total': latest[f'total_{operation_type}s'] if latest else Decimal('0'),
+            'new_count': len(new),
+            'new_total': sum((f['amount'] for f in new), Decimal('0')),
+            'existing_count': len(of_type) - len(new),
+        })
 
     current_total_value = latest['current_total_value'] if latest else Decimal('0')
     statement_end_date = latest['statement_end_date'] if latest else ''
     net_earnings = latest['net_earnings'] if latest else Decimal('0')
 
     base_value = get_holding_base_value(db, user_id, holding, statement_end_date) if holding else Decimal('0')
-    projected_base = (base_value + new_deposit_total).quantize(DECIMAL_MONEY_PLACES)
+    projected_base = (base_value + new_flow_total).quantize(DECIMAL_MONEY_PLACES)
     gain_to_book = (current_total_value - projected_base).quantize(DECIMAL_MONEY_PLACES) if current_total_value else Decimal('0')
 
     # A windowed (non-full-history) export would understate deposits/earnings.
@@ -5777,11 +5807,8 @@ def build_mintos_import_plan(db, user_id, account_id, holding_id, create_holding
         'currency': latest['currency'] if latest else DEFAULT_BASE_CURRENCY,
         'statement_end_date': statement_end_date,
         'date_from': latest['date_from'] if latest else '',
-        'deposits': deposits,
-        'total_deposits': latest['total_deposits'] if latest else Decimal('0'),
-        'new_deposit_count': len(new_deposits),
-        'new_deposit_total': new_deposit_total,
-        'existing_deposit_count': len(deposits) - len(new_deposits),
+        'flows': flows,
+        'movements': movements,
         'net_earnings': net_earnings,
         'current_total_value': current_total_value,
         'gain_to_book': gain_to_book,
@@ -5793,50 +5820,38 @@ def build_mintos_import_plan(db, user_id, account_id, holding_id, create_holding
 
 
 def import_mintos_statement(db, user_id, holding, plan):
-    """Apply new deposits to the cost basis, then set the current total value via
-    an evolution valuation. Idempotent: deposits are keyed by id_transaction and
-    a statement already booked at the same date and value is left unchanged."""
+    """Book new deposits and withdrawals (apply_total_value_flow), then set the
+    current total value via an evolution valuation. Idempotent: flows are keyed by
+    id_transaction and a statement already booked at the same date and value is
+    left unchanged."""
     existing_ids = {
         row['id_transaction'] for row in db.execute(
             'SELECT id_transaction FROM investment_operations WHERE user_id = ? AND id_transaction IS NOT NULL',
             (user_id,),
         ).fetchall()
     }
-    invested = Decimal(str(holding['avg_cost'] or 0)).quantize(DECIMAL_MONEY_PLACES)
-    value = Decimal(str(holding['current_price'] or 0)).quantize(DECIMAL_MONEY_PLACES)
-    # A deposit dated on or before the newest valuation is already inside that value
-    # (same rule as get_net_contributions); only later ones raise the current value.
-    latest = get_latest_valuation(db, user_id, holding['id'])
-    value_cutoff = latest['valuation_date'] if latest else ''
-    deposits_created = 0
-    for dep in plan['deposits']:
-        if dep['id_transaction'] in existing_ids:
+    created = {'deposit': 0, 'withdrawal': 0}
+    for flow in plan['flows']:
+        if flow['id_transaction'] in existing_ids:
             continue
-        invested = (invested + dep['amount']).quantize(DECIMAL_MONEY_PLACES)
-        if dep['date'] > value_cutoff:
-            value = (value + dep['amount']).quantize(DECIMAL_MONEY_PLACES)
-        db.execute(
-            '''UPDATE investment_holdings
-               SET quantity = 1, avg_cost = ?, current_price = ?, updated_at = CURRENT_TIMESTAMP
-               WHERE id = ? AND user_id = ?''',
-            (float(invested), float(value), holding['id'], user_id),
-        )
+        apply_total_value_flow(db, user_id, holding, flow['operation_type'], flow['amount'], flow['date'])
         db.execute(
             '''INSERT INTO investment_operations
                (user_id, account_id, holding_id, operation_type, amount, currency, is_reinvested, note, operation_date, id_transaction)
-               VALUES (?, ?, ?, 'deposit', ?, ?, 0, ?, ?, ?)''',
+               VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)''',
             (
                 user_id,
                 holding['account_id'],
                 holding['id'],
-                float(dep['amount']),
+                flow['operation_type'],
+                float(flow['amount']),
                 holding['currency'],
                 'Imported from Mintos statement',
-                dep['date'],
-                dep['id_transaction'],
+                flow['date'],
+                flow['id_transaction'],
             ),
         )
-        deposits_created += 1
+        created[flow['operation_type']] += 1
 
     holding = db.execute('SELECT * FROM investment_holdings WHERE id = ?', (holding['id'],)).fetchone()
 
@@ -5863,7 +5878,11 @@ def import_mintos_statement(db, user_id, holding, plan):
                 note='Imported from Mintos statement',
             )
 
-    return {'deposits_created': deposits_created, 'valuation_action': valuation_action}
+    return {
+        'deposits_created': created['deposit'],
+        'withdrawals_created': created['withdrawal'],
+        'valuation_action': valuation_action,
+    }
 
 
 BANK_IMPORT_PARSERS = {
@@ -7232,7 +7251,7 @@ def run_mintos_import(db, user_id, settings):
     })
     db.commit()
     return (
-        f"Mintos: added {result['deposits_created']} deposit(s); "
+        f"Mintos: added {result['deposits_created']} deposit(s) and {result['withdrawals_created']} withdrawal(s); "
         f"value {result['valuation_action']} at {format_currency(plan['current_total_value'], plan['currency'])}."
     )
 

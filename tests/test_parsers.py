@@ -250,20 +250,28 @@ def test_parse_iberia_cards_xlsx(tmp_path):
 
 def test_parse_mintos_xlsx(tmp_path):
     path = write_xlsx(tmp_path / 'Mintos 01_01_2026.xlsx', [
-        ['Date', 'Transaction Type', 'Amount', 'Currency', 'Date from'],
-        [datetime(2025, 6, 1), 'Deposits', 1000, 'EUR', datetime(2025, 1, 1)],
-        [datetime(2025, 6, 2), 'Investment', -900, 'EUR', None],
-        [datetime(2025, 7, 1), 'Interest received', 12.34, 'EUR', None],
-        [datetime(2025, 7, 1), 'Tax withholding', -1.2, 'EUR', None],
-        [datetime(2025, 8, 1), 'Something new', 5, 'EUR', None],
+        ['Date', 'Transaction Type', 'Amount', 'Currency'],
+        [datetime(2025, 6, 1), 'Deposits', 1000, 'EUR'],
+        [datetime(2025, 6, 2), 'Investment', -900, 'EUR'],
+        [datetime(2025, 7, 1), 'Interest received', 12.34, 'EUR'],
+        [datetime(2025, 7, 1), 'Tax withholding', -1.2, 'EUR'],
+        # Fractions of a cent: they add up, rather than rounding to nothing one by one.
+        *[[datetime(2025, 7, 2), 'Interest received', 0.004, 'EUR'] for _ in range(10)],
+        [datetime(2025, 7, 15), 'Bonus', 25, 'EUR'],
+        [datetime(2025, 7, 20), 'Withdrawal', -100.5, 'EUR'],
+        [datetime(2025, 8, 1), 'Something new', 5, 'EUR'],
     ])
     result = ft.parse_mintos_xlsx(path)
 
     assert result['total_deposits'] == Decimal('1000.00')
-    assert result['net_earnings'] == Decimal('11.14')
-    assert result['current_total_value'] == Decimal('1011.14')
+    assert result['total_withdrawals'] == Decimal('100.50')
+    assert result['net_earnings'] == Decimal('36.18')
+    assert result['current_total_value'] == Decimal('935.68')
     assert result['outstanding_principal'] == Decimal('900.00')
-    # The statement end is the latest row of any type, including unknown ones.
-    assert result['statement_end_date'] == '2025-08-01'
-    assert result['date_from'] == '2025-01-01'
+    assert [(flow['operation_type'], flow['date'], flow['amount']) for flow in result['flows']] == [
+        ('deposit', '2025-06-01', Decimal('1000.00')),
+        ('withdrawal', '2025-07-20', Decimal('100.50')),
+    ]
+    # The statement spans its rows of any type, including unknown ones.
+    assert (result['date_from'], result['statement_end_date']) == ('2025-06-01', '2025-08-01')
     assert result['skipped'] == {'UNKNOWN_TYPE:Something new': 1}
