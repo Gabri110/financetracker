@@ -144,6 +144,33 @@ def normalize_category_color(value):
     value = (value or '').strip()
     return value if CATEGORY_COLOR_RE.match(value) else DEFAULT_CATEGORY_COLOR
 
+
+# What kind of spending an expense category is (categories.expense_group, NULL until
+# you pick one). Income splits into these groups plus what was saved. The colours
+# pass the colour-blind checks as neighbours on one bar, in this order.
+EXPENSE_GROUPS = {
+    'fixed': {'label': 'Fixed', 'color': '#2a78d6',
+              'hint': 'The same every month: rent or mortgage, insurance, subscriptions'},
+    'optimizable': {'label': 'Optimizable', 'color': '#eb6834',
+                    'hint': 'Needed: can be trimmed, not cut to zero (groceries, utilities)'},
+    'discretionary': {'label': 'Discretionary', 'color': '#6250d6',
+                      'hint': 'Can be cut from one day to the next: going out, clothes'},
+    'extraordinary': {'label': 'Extraordinary', 'color': '#e87ba4',
+                      'hint': 'One-off big spending: a house, a car'},
+}
+# Spending in no group: categories without one, and uncategorized transactions.
+UNCLASSIFIED_SPENDING = {'label': 'Not classified', 'color': '#adb5bd',
+                         'hint': 'Categories without a group, and uncategorized transactions'}
+SAVED_COLOR = '#008300'
+# Spending that goes on when you cut everything you can: liquidity in months of it.
+ESSENTIAL_EXPENSE_GROUPS = ('fixed', 'optimizable')
+
+
+def normalize_expense_group(category_type, value):
+    """An expense category's group key, or None (no group, or not an expense category)."""
+    value = (value or '').strip().lower()
+    return value if category_type == 'expense' and value in EXPENSE_GROUPS else None
+
 DEFAULT_BASE_CURRENCY = 'EUR'
 # Bank-statement drop folders live in <DATA_DIR>/raw/<bank>/ (Docker: on the /data volume).
 DATA_DIR = os.environ.get('DATA_DIR', 'data')
@@ -165,6 +192,9 @@ VALUATION_TRACKED_CLASSES = ('Mintos Lending', 'Fixed Income Fund', 'Money Marke
 # Held as one total value (quantity 1, current_price = value, avg_cost = money put
 # in): deposits and withdrawals move money in and out, evolutions set the value.
 TOTAL_VALUE_CLASSES = ('Mintos Lending', 'Money Market Fund')
+# Holdings that are cash you can take out any day: the overview counts them as
+# liquidity too (net worth once), and they stay investments on the Investments page.
+LIQUID_ASSET_CLASSES = ('Money Market Fund',)
 # Note on the duplicate 'dividend' operations older versions wrote per valuation
 # (removed by migrate_drop_synthetic_return_ops).
 SYNTHETIC_RETURN_NOTE_PREFIX = 'Auto return from valuation'
@@ -405,6 +435,8 @@ def balance_class(amount):
 app.jinja_env.globals['format_currency'] = format_currency
 app.jinja_env.globals['format_amount'] = format_amount
 app.jinja_env.globals['balance_class'] = balance_class
+app.jinja_env.globals['expense_groups'] = EXPENSE_GROUPS
+app.jinja_env.globals['saved_color'] = SAVED_COLOR
 # Colours for chart series that have none of their own (asset classes, holdings).
 app.jinja_env.globals['chart_palette'] = [
     '#3498db', '#27ae60', '#f39c12', '#9b59b6', '#1abc9c', '#e67e22', '#34495e', '#e84393', '#16a085', '#7f8c8d',
@@ -747,6 +779,12 @@ def migrate_rule_amount_limits(db):
     add_column_if_missing(db, 'category_rules', 'max_amount', 'REAL')
 
 
+def migrate_category_expense_groups(db):
+    """Expense categories can be filed as fixed, optimizable, discretionary or
+    extraordinary spending (EXPENSE_GROUPS); existing ones start without a group."""
+    add_column_if_missing(db, 'categories', 'expense_group', 'TEXT')
+
+
 MIGRATIONS = [
     migrate_add_late_columns,
     migrate_add_indexes,
@@ -759,6 +797,7 @@ MIGRATIONS = [
     migrate_link_cash_holdings,
     migrate_hide_archived_accounts,
     migrate_rule_amount_limits,
+    migrate_category_expense_groups,
 ]
 
 
@@ -1492,9 +1531,12 @@ def fetch_accounts_export_rows(db, user_id):
     return rows
 
 
+CATEGORY_EXPORT_HEADERS = ['NAME', 'CATEGORY_TYPE', 'ICON', 'COLOR', 'EXPENSE_GROUP']
+
+
 def fetch_categories_export_rows(db, user_id):
     categories = db.execute(
-        '''SELECT name, category_type, icon, color
+        '''SELECT name, category_type, icon, color, expense_group
            FROM categories WHERE user_id = ? ORDER BY category_type, name''',
         (user_id,),
     ).fetchall()
@@ -1503,6 +1545,7 @@ def fetch_categories_export_rows(db, user_id):
         'CATEGORY_TYPE': row['category_type'],
         'ICON': row['icon'] or '',
         'COLOR': row['color'] or '',
+        'EXPENSE_GROUP': row['expense_group'] or '',
     } for row in categories]
 
 
@@ -1654,22 +1697,24 @@ def upsert_categories_from_rows(db, user_id, category_rows):
 
         icon = (row.get('ICON') or '📁').strip() or '📁'
         color = normalize_category_color(row.get('COLOR'))
+        expense_group = normalize_expense_group(category_type, row.get('EXPENSE_GROUP'))
         key = normalized_key(name, category_type)
         existing_id = cache.get(key)
 
         if existing_id:
+            # A file from before expense groups has no such column: keep the group set here.
             db.execute(
                 '''UPDATE categories
-                   SET icon = ?, color = ?
+                   SET icon = ?, color = ?, expense_group = CASE WHEN ? THEN ? ELSE expense_group END
                    WHERE id = ? AND user_id = ?''',
-                (icon, color, existing_id, user_id),
+                (icon, color, 'EXPENSE_GROUP' in row, expense_group, existing_id, user_id),
             )
             updated += 1
         else:
             db.execute(
-                '''INSERT INTO categories (user_id, name, category_type, icon, color)
-                   VALUES (?, ?, ?, ?, ?)''',
-                (user_id, name, category_type, icon, color),
+                '''INSERT INTO categories (user_id, name, category_type, icon, color, expense_group)
+                   VALUES (?, ?, ?, ?, ?, ?)''',
+                (user_id, name, category_type, icon, color, expense_group),
             )
             new_id = db.execute('SELECT last_insert_rowid()').fetchone()[0]
             cache[key] = new_id
@@ -2030,22 +2075,23 @@ def update_exchange_rate():
 def create_default_categories(user_id):
     db = get_db()
     default_categories = [
-        ('Income', 'income', '💰', '#28a745'),
-        ('Salary', 'income', '💵', '#28a745'),
-        ('Groceries', 'expense', '🛒', '#dc3545'),
-        ('Utilities', 'expense', '💡', '#fd7e14'),
-        ('Transportation', 'expense', '🚗', '#17a2b8'),
-        ('Entertainment', 'expense', '🎬', '#6f42c1'),
-        ('Dining Out', 'expense', '🍽️', '#e83e8c'),
-        ('Shopping', 'expense', '🛍️', '#20c997'),
-        ('Healthcare', 'expense', '🏥', '#007bff'),
-        ('Housing', 'expense', '🏠', '#6c757d'),
-        ('Transfer', 'transfer', '↔️', '#adb5bd'),
+        ('Income', 'income', '💰', '#28a745', None),
+        ('Salary', 'income', '💵', '#28a745', None),
+        ('Groceries', 'expense', '🛒', '#dc3545', 'optimizable'),
+        ('Utilities', 'expense', '💡', '#fd7e14', 'optimizable'),
+        ('Transportation', 'expense', '🚗', '#17a2b8', 'optimizable'),
+        ('Entertainment', 'expense', '🎬', '#6f42c1', 'discretionary'),
+        ('Dining Out', 'expense', '🍽️', '#e83e8c', 'discretionary'),
+        ('Shopping', 'expense', '🛍️', '#20c997', 'discretionary'),
+        ('Healthcare', 'expense', '🏥', '#007bff', 'optimizable'),
+        ('Housing', 'expense', '🏠', '#6c757d', 'fixed'),
+        ('Transfer', 'transfer', '↔️', '#adb5bd', None),
     ]
-    for name, cat_type, icon, color in default_categories:
+    for name, cat_type, icon, color, expense_group in default_categories:
         db.execute(
-            'INSERT INTO categories (user_id, name, category_type, icon, color) VALUES (?, ?, ?, ?, ?)',
-            (user_id, name, cat_type, icon, color)
+            '''INSERT INTO categories (user_id, name, category_type, icon, color, expense_group)
+               VALUES (?, ?, ?, ?, ?, ?)''',
+            (user_id, name, cat_type, icon, color, expense_group)
         )
     db.commit()
 
@@ -2077,6 +2123,8 @@ def auto_categorize_transaction(user_id, description, payee, rules=None, amount=
     (from load_category_rules) when categorizing many rows at once."""
     if rules is None:
         rules = load_category_rules(get_db(), user_id)
+    if amount is not None and not float(amount):
+        return None  # zero-amount rows (card authorisations, voids) are not worth categorising
 
     for rule in rules:
         if not rule_amount_matches(rule, amount):
@@ -2120,6 +2168,8 @@ def match_import_category(user_id, rules, categories, description, payee, catego
     )
     if category_id:
         return category_id, True
+    if amount is not None and not float(amount):
+        return None, False
     if category_text:
         text = category_text.lower()
         mapped = BANK_CATEGORY_NAMES.get(text)
@@ -2329,10 +2379,15 @@ def complete_months(start_month, end_month, current_month, first_month):
     return months
 
 
+# Cash-flow periods counted back from today: key -> (complete months, label).
+RECENT_CASH_FLOW_PERIODS = {'12m': (12, 'Last 12 months'), '3m': (3, 'Last 3 months')}
+
+
 def cash_flow_period(db, user_id, period, current_month):
-    """Months a cash-flow view covers: `period` is '12m' (the last 12 complete months)
-    or a year 'YYYY'. Averages only use complete months; the chart adds the month in
-    progress. Returns {key, label, months, chart_months, years}."""
+    """Months a cash-flow view covers: `period` is a RECENT_CASH_FLOW_PERIODS key
+    ('12m', '3m': the last N complete months) or a year 'YYYY'. Averages only use
+    complete months; the chart adds the month in progress.
+    Returns {key, label, months, chart_months, years}."""
     # min(): a future-dated row mustn't start the period after today.
     first_month = min(first_cash_flow_month(db, user_id) or current_month, current_month)
     years = [str(year) for year in range(int(current_month[:4]), int(first_month[:4]) - 1, -1)]
@@ -2341,10 +2396,11 @@ def cash_flow_period(db, user_id, period, current_month):
         chart_months = month_span(months[0], min(f'{period}-12', current_month)) if months else []
         label = period
     else:
-        period = '12m'
-        months = complete_months(shift_month(current_month, -12), current_month, current_month, first_month)
+        if period not in RECENT_CASH_FLOW_PERIODS:
+            period = '12m'
+        count, label = RECENT_CASH_FLOW_PERIODS[period]
+        months = complete_months(shift_month(current_month, -count), current_month, current_month, first_month)
         chart_months = month_span(months[0], current_month)
-        label = 'Last 12 months'
     return {'key': period, 'label': label, 'months': months, 'chart_months': chart_months, 'years': years}
 
 
@@ -2369,14 +2425,15 @@ def yearly_cash_flow(db, user_id, base_currency, current_month):
 
 def category_totals(db, user_id, base_currency, months, transaction_type='expense'):
     """Income or expense per category over consecutive months, largest first:
-    {name, icon, color, total, monthly_avg, share_pct}. Rows without a category are
-    one 'Uncategorized' entry, so the totals add up to the period's. Totals are net of
-    refunds, so a category refunded more than it spent is negative, and one refunded
-    in full is left out."""
+    {name, icon, color, expense_group, total, monthly_avg, share_pct}. Rows without a
+    category are one 'Uncategorized' entry, so the totals add up to the period's.
+    Totals are net of refunds, so a category refunded more than it spent is negative,
+    and one refunded in full is left out."""
     if not months:
         return []
     rows = db.execute(f'''
-        SELECT c.id, c.name, c.icon, c.color, {CASH_FLOW_NET_AMOUNT_SQL} AS amount, a.currency AS account_currency
+        SELECT c.id, c.name, c.icon, c.color, c.expense_group,
+               {CASH_FLOW_NET_AMOUNT_SQL} AS amount, a.currency AS account_currency
         FROM transactions t
         LEFT JOIN categories c ON t.category_id = c.id AND c.user_id = t.user_id
         JOIN accounts a ON t.account_id = a.id
@@ -2387,7 +2444,7 @@ def category_totals(db, user_id, base_currency, months, transaction_type='expens
     for row in rows:
         entry = totals.setdefault(row['id'], {
             'name': row['name'] or 'Uncategorized', 'icon': row['icon'] or '❔',
-            'color': row['color'] or '#adb5bd', 'total': 0.0,
+            'color': row['color'] or '#adb5bd', 'expense_group': row['expense_group'], 'total': 0.0,
         })
         entry['total'] += convert_amount(db, row['amount'], row['account_currency'], base_currency)
     totals = {key: entry for key, entry in totals.items() if abs(entry['total']) >= 0.005}
@@ -2398,15 +2455,82 @@ def category_totals(db, user_id, base_currency, months, transaction_type='expens
     return sorted(totals.values(), key=lambda item: item['total'], reverse=True)
 
 
-def top_categories(categories, limit):
-    """The first `limit` of category_totals, the rest summed into one 'Other' entry."""
-    if len(categories) <= limit:
-        return categories
-    rest = categories[limit - 1:]
-    other = {'name': 'Other', 'icon': '➕', 'color': '#ced4da'}
-    for key in ('total', 'monthly_avg', 'share_pct'):
-        other[key] = sum(entry[key] for entry in rest)
-    return categories[:limit - 1] + [other]
+def income_split(summary, expense_categories):
+    """Where a period's income went: the spending of each EXPENSE_GROUPS group (from
+    the period's expense category_totals, so net of refunds), spending in no group
+    (only when there is some), then what was saved. Each part: {key, label, color,
+    hint, total, monthly_avg, income_pct (None without income), bar_pct, categories}.
+    bar_pct sizes the parts on one bar as long as the larger of income and spending:
+    spending more than you earn fills it with no room left for savings."""
+    months = summary['months'] or 1
+    groups = {key: {'key': key, **group, 'total': 0.0, 'categories': []} for key, group in EXPENSE_GROUPS.items()}
+    unclassified = {'key': 'unclassified', **UNCLASSIFIED_SPENDING, 'total': 0.0, 'categories': []}
+    for category in expense_categories:
+        part = groups.get(category['expense_group'], unclassified)
+        part['total'] += category['total']
+        part['categories'].append(category)
+    saved = {'key': 'saved', 'label': 'Saved', 'color': SAVED_COLOR, 'hint': 'Income left after spending',
+             'total': summary['savings'], 'categories': []}
+    parts = list(groups.values()) + ([unclassified] if unclassified['categories'] else []) + [saved]
+    income = summary['income']
+    bar_length = max(income, summary['expenses'])
+    for part in parts:
+        part['monthly_avg'] = part['total'] / months
+        part['income_pct'] = part['total'] / income * 100 if income > 0 else None
+        part['bar_pct'] = max(part['total'], 0) / bar_length * 100 if bar_length > 0 else 0.0
+    return parts
+
+
+def liquidity_in_months(liquidity, split):
+    """How many months `liquidity` lasts at an income_split's monthly spending:
+    (usual, essential). Usual spending leaves the extraordinary out; essential is
+    only the ESSENTIAL_EXPENSE_GROUPS. None where that spending isn't positive."""
+    spending = {part['key']: part['monthly_avg'] for part in split if part['key'] != 'saved'}
+    usual = sum(avg for key, avg in spending.items() if key != 'extraordinary')
+    essential = sum(spending[key] for key in ESSENTIAL_EXPENSE_GROUPS)
+    return (liquidity / usual if usual > 0 else None,
+            liquidity / essential if essential > 0 else None)
+
+
+def savings_destinations(db, user_id, base_currency, months, savings):
+    """Where a period's savings went: the money put into the holdings of the
+    Investments page (buys and deposits, less sales and withdrawals) per asset
+    class, and the rest, which stayed in the accounts as cash (negative when more
+    was invested than saved). Largest first: {name, hint, total, monthly_avg,
+    savings_pct (None unless something was saved), liquid, holdings}."""
+    if not months:
+        return []
+    classes = {}
+    for row in db.execute('''
+        SELECT h.asset_class, h.asset_name, o.operation_type, o.amount, o.currency
+        FROM investment_operations o
+        JOIN investment_holdings h ON h.id = o.holding_id AND h.user_id = o.user_id
+        JOIN accounts a ON a.id = h.account_id AND a.user_id = h.user_id
+        WHERE o.user_id = ? AND o.operation_type IN ('buy', 'deposit', 'sell', 'withdrawal')
+          AND a.account_type = 'investment' AND COALESCE(a.is_investment_dashboard, 0) = 1
+          AND o.operation_date >= ? AND o.operation_date < ?
+    ''', (user_id, *month_date_range(months))).fetchall():
+        amount = convert_amount(db, row['amount'] or 0, row['currency'], base_currency)
+        if row['operation_type'] in ('sell', 'withdrawal'):
+            amount = -amount
+        entry = classes.setdefault(row['asset_class'], {
+            'name': row['asset_class'], 'hint': None, 'total': 0.0, 'by_holding': defaultdict(float),
+        })
+        entry['total'] += amount
+        entry['by_holding'][row['asset_name']] += amount
+
+    destinations = [entry for entry in classes.values() if abs(entry['total']) >= 0.005]
+    kept = savings - sum(entry['total'] for entry in classes.values())
+    destinations.append({'name': 'Kept as cash', 'total': kept, 'by_holding': {},
+                         'hint': 'Not invested: it stays in your accounts' if kept >= 0
+                         else 'More was invested than saved: the rest came out of your cash'})
+    for entry in destinations:
+        entry['monthly_avg'] = entry['total'] / len(months)
+        entry['savings_pct'] = entry['total'] / savings * 100 if savings > 0 else None
+        entry['liquid'] = entry['name'] in LIQUID_ASSET_CLASSES
+        entry['holdings'] = [name for name, total in sorted(entry.pop('by_holding').items(), key=lambda item: -item[1])
+                             if abs(total) >= 0.005]
+    return sorted(destinations, key=lambda entry: entry['total'], reverse=True)
 
 
 def get_account_current_balance(db, user_id, account_id):
@@ -3222,12 +3346,21 @@ def dashboard():
         acc for acc in get_accounts_with_balances(db, uid)
         if not acc['hidden_from_dashboard'] and not is_investment_portfolio(acc)
     ]
-    # Liquidity: the cash accounts, by currency and in base currency, largest first.
+    counted_ids = {acc['id'] for acc in accounts}
+    investment_data = build_investment_dashboard_data(db, uid, base_currency)
+    record_portfolio_history(db, uid, base_currency, investment_data)
+    # Money market funds are liquidity too (a linked one is its account, already there).
+    liquid_funds = [item for item in investment_data['holdings']
+                    if item['asset_class'] in LIQUID_ASSET_CLASSES and item['current_value']
+                    and item['linked_account_id'] not in counted_ids]
+
+    # Liquidity: the cash accounts and liquid funds, by currency and in base currency, largest first.
     cash_by_currency = {}
-    for acc in accounts:
-        entry = cash_by_currency.setdefault(acc['currency'], {'currency': acc['currency'], 'amount': 0.0, 'base': 0.0})
-        entry['amount'] += acc['calculated_balance'] or 0
-        entry['base'] += convert_amount(db, acc['calculated_balance'] or 0, acc['currency'], base_currency)
+    for currency, amount in ([(acc['currency'], acc['calculated_balance'] or 0) for acc in accounts]
+                             + [(item['currency'], item['current_value']) for item in liquid_funds]):
+        entry = cash_by_currency.setdefault(currency, {'currency': currency, 'amount': 0.0, 'base': 0.0})
+        entry['amount'] += amount
+        entry['base'] += convert_amount(db, amount, currency, base_currency)
     cash_by_currency = sorted(cash_by_currency.values(), key=lambda entry: entry['base'], reverse=True)
     cash_balance = sum(entry['base'] for entry in cash_by_currency)
 
@@ -3235,27 +3368,35 @@ def dashboard():
     period = cash_flow_period(db, uid, '12m', current_month)
     chart_data = monthly_cash_flow(db, uid, base_currency, period['chart_months'])
     year_summary = cash_flow_summary([row for row in chart_data if row['month'] in period['months']])
+    # The last 3 complete months, next to the year's averages: lie within the chart's months.
+    recent_period = cash_flow_period(db, uid, '3m', current_month)
+    recent_summary = cash_flow_summary([row for row in chart_data if row['month'] in recent_period['months']])
     this_month = monthly_cash_flow(db, uid, base_currency, [current_month])[0]
-    spending = top_categories(category_totals(db, uid, base_currency, period['months']), 8)
+    spending = category_totals(db, uid, base_currency, period['months'])
+    split = income_split(year_summary, spending)
 
-    investment_data = build_investment_dashboard_data(db, uid, base_currency)
-    record_portfolio_history(db, uid, base_currency, investment_data)
-    # A holding linked to a cash account is worth that account's balance, which the
-    # cash total already holds: count it once.
-    counted_ids = {acc['id'] for acc in accounts}
-    linked_counted = sum(item['current_value_base'] for item in investment_data['holdings']
-                         if item['linked_account_id'] in counted_ids)
+    # A holding linked to a cash account is worth that account's balance, and a liquid
+    # fund is in liquidity too: the cash total already holds both, so count them once.
+    counted_twice = sum(item['current_value_base'] for item in investment_data['holdings']
+                        if item['linked_account_id'] in counted_ids) \
+        + sum(item['current_value_base'] for item in liquid_funds)
 
     return render_template('dashboard.html',
                            accounts=accounts,
+                           liquid_funds=liquid_funds,
                            cash_balance=cash_balance,
                            cash_by_currency=cash_by_currency,
-                           net_worth=cash_balance + investment_data['total_portfolio_value'] - linked_counted,
+                           net_worth=cash_balance + investment_data['total_portfolio_value'] - counted_twice,
                            period=period,
                            chart_data=chart_data,
                            year_summary=year_summary,
+                           recent_summary=recent_summary,
                            this_month=this_month,
                            spending=spending,
+                           split=split,
+                           liquidity_months=liquidity_in_months(cash_balance, split),
+                           savings=savings_destinations(db, uid, base_currency, period['months'],
+                                                        year_summary['savings']),
                            investments=investment_data,
                            top_holdings=[item for item in investment_data['holdings']
                                          if item['current_value_base'] > 0][:6],
@@ -4608,6 +4749,55 @@ def edit_transaction(transaction_id):
     return render_transaction_form(db, transaction, peer)
 
 
+@app.route('/transactions/<int:transaction_id>/category', methods=['POST'])
+@login_required
+def set_transaction_category(transaction_id):
+    """Change only the category, from the Transactions list; the list's filters
+    and page ride along in the query string so you land back where you were."""
+    db = get_db()
+    transaction = db.execute('SELECT * FROM transactions WHERE id = ? AND user_id = ?',
+                             (transaction_id, current_user.id)).fetchone()
+    category_id = request.form.get('category_id', type=int)
+    if not transaction:
+        flash('Transaction not found.', 'danger')
+    elif category_id and not db.execute('SELECT 1 FROM categories WHERE id = ? AND user_id = ?',
+                                        (category_id, current_user.id)).fetchone():
+        flash('Invalid category selected.', 'danger')
+    else:
+        peer = get_transfer_peer(db, current_user.id, transaction)
+        db.execute('UPDATE transactions SET category_id = ? WHERE id IN (?, ?) AND user_id = ?',
+                   (category_id, transaction_id, peer['id'] if peer else transaction_id, current_user.id))
+        db.commit()
+    return redirect(url_for('transactions', **request.args))
+
+
+@app.route('/transactions/category', methods=['POST'])
+@login_required
+def set_transactions_category():
+    """Give every transaction ticked in the Transactions list one category ('none' =
+    Uncategorized); like a single change, the other leg of a transfer follows."""
+    db = get_db()
+    transaction_ids = request.form.getlist('transaction_ids', type=int)
+    category_id = request.form.get('category_id', type=int)
+    if not transaction_ids:
+        flash('Select at least one transaction.', 'warning')
+    elif category_id and not db.execute('SELECT 1 FROM categories WHERE id = ? AND user_id = ?',
+                                        (category_id, current_user.id)).fetchone():
+        flash('Invalid category selected.', 'danger')
+    else:
+        placeholders = ','.join('?' * len(transaction_ids))
+        rows = db.execute(
+            f'SELECT id, transfer_peer_id FROM transactions WHERE user_id = ? AND id IN ({placeholders})',
+            (current_user.id, *transaction_ids),
+        ).fetchall()
+        targets = {row['id'] for row in rows} | {row['transfer_peer_id'] for row in rows if row['transfer_peer_id']}
+        db.executemany('UPDATE transactions SET category_id = ? WHERE id = ? AND user_id = ?',
+                       [(category_id, target, current_user.id) for target in targets])
+        db.commit()
+        flash(f'Category changed on {len(rows)} transaction(s).', 'success')
+    return redirect(url_for('transactions', **request.args))
+
+
 @app.route('/transactions/<int:transaction_id>/delete', methods=['POST'])
 @login_required
 def delete_transaction(transaction_id):
@@ -5823,6 +6013,61 @@ def drop_rows_booked_by_wallet_sync(db, user_id, rows, day):
     return kept
 
 
+def categorize_bank_feed_from_wallet(db, user_id, wallet_rows):
+    """The Revolut bank feed carries no category. Give its uncategorized income and
+    expenses the category the wallet export implies for the same movement: same
+    currency and signed amount within OWN_TRANSFER_WINDOW_DAYS, one for one, a shared
+    name word first, then the nearest day. Only a category of the row's own type is
+    set. Returns how many rows got one."""
+    signed = "CASE t.transaction_type WHEN 'income' THEN t.amount ELSE -t.amount END"
+    bank_rows = db.execute(
+        f'''SELECT t.id, t.date, {signed} AS amount, t.transaction_type, t.description, t.payee, a.currency
+            FROM transactions t JOIN accounts a ON a.id = t.account_id
+            WHERE t.user_id = ? AND t.category_id IS NULL AND t.transaction_type IN ('income', 'expense')
+              AND t.id_transaction LIKE 'rvb\\_%' ESCAPE '\\' ''',
+        (user_id,),
+    ).fetchall()
+    if not bank_rows:
+        return 0
+    wallet_by_amount = defaultdict(list)
+    for index, row in enumerate(wallet_rows):
+        wallet_by_amount[(row['currency'], Decimal(str(row['amount'])).quantize(DECIMAL_MONEY_PLACES))].append(index)
+
+    pairs = []
+    for bank in bank_rows:
+        key = (normalize_currency(bank['currency']), Decimal(str(bank['amount'])).quantize(DECIMAL_MONEY_PLACES))
+        bank_day = datetime.strptime(bank['date'][:10], '%Y-%m-%d')
+        for index in wallet_by_amount.get(key, ()):
+            wallet = wallet_rows[index]
+            days = abs((datetime.strptime(wallet['date'][:10], '%Y-%m-%d') - bank_day).days)
+            if days <= OWN_TRANSFER_WINDOW_DAYS:
+                shares_word = bool(transfer_name_words(bank) & transfer_name_words(wallet))
+                pairs.append((not shares_word, days, bank['id'], index))
+
+    categories = db.execute('SELECT * FROM categories WHERE user_id = ?', (user_id,)).fetchall()
+    categories_by_id = {cat['id']: cat for cat in categories}
+    rules = load_category_rules(db, user_id)
+    types = {bank['id']: bank['transaction_type'] for bank in bank_rows}
+    used_bank, used_wallet = set(), set()
+    categorized = 0
+    for _, _, bank_id, index in sorted(pairs):
+        if bank_id in used_bank or index in used_wallet:
+            continue
+        used_bank.add(bank_id)
+        used_wallet.add(index)
+        wallet = wallet_rows[index]
+        category_id, _ = match_import_category(
+            user_id, rules, categories, wallet['description'], wallet['payee'], wallet['category_text'],
+            amount=wallet['amount'],
+        )
+        category = categories_by_id.get(category_id)
+        if category and category['category_type'] == types[bank_id]:
+            db.execute('UPDATE transactions SET category_id = ? WHERE id = ? AND user_id = ?',
+                       (category_id, bank_id, user_id))
+            categorized += 1
+    return categorized
+
+
 def build_bank_import_plan(db, user_id, source, settings):
     """Load all source files, apply settings, and return everything the preview
     shows and the confirm step executes (single shared code path)."""
@@ -5842,6 +6087,9 @@ def build_bank_import_plan(db, user_id, source, settings):
             settings['from_date'] = from_date
     bank_feed_from = revolut_bank_feed_from(db, user_id) if source == 'revolut' else None
     skipped_bank_feed = 0
+    # Once the bank feed is on, every wallet cash row (of any day or currency, mapped
+    # or not) lends its category to the same move in the feed, which has none.
+    wallet_cash_rows = [row for row in data['rows'] if not row.get('fund_pocket')] if bank_feed_from else []
     enabled_currencies = set(settings.get('enabled_currencies') or [])
     transfer_patterns = [
         pattern.lower() for pattern in (settings.get('transfer_patterns') or []) if pattern
@@ -6020,6 +6268,7 @@ def build_bank_import_plan(db, user_id, source, settings):
         'skipped_unmapped': skipped_unmapped,
         'skipped_before_date': skipped_before_date,
         'skipped_bank_feed': skipped_bank_feed,
+        'wallet_cash_rows': wallet_cash_rows,
         'pattern_transfers': pattern_transfers,
         'legacy_matches': legacy_matches,
         'investment_plan': investment_plan,
@@ -6145,9 +6394,15 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
                 or (not by_rule and is_transfer_like_category(category_text))
             ):
                 transaction_type = 'transfer'
-            # Every transfer is an internal transfer, whatever the bank calls it.
-            if transaction_type == 'transfer' and not matched_category_id:
-                matched_category_id = internal_transfer_id
+            # Every transfer is an internal transfer, whatever the bank calls it. A rule
+            # for another category (Saveback's income, say) must not claim a transfer
+            # leg the parser itself marked.
+            if transaction_type == 'transfer' and (
+                not matched_category_id
+                or (row['transaction_type'] == 'transfer'
+                    and matched_category and matched_category['category_type'] != 'transfer')
+            ):
+                matched_category_id = internal_transfer_id or matched_category_id
 
             outcome = upsert_transaction_by_external_id(
                 db, user_id,
@@ -6740,6 +6995,8 @@ def run_bank_import(db, user_id, source, settings):
     when the source files can't be read."""
     plan = build_bank_import_plan(db, user_id, source, settings)
     imported, updated, migrated, errors = upsert_bank_transactions(db, user_id, plan['rows'])
+    bank_feed_categorized = categorize_bank_feed_from_wallet(db, user_id, plan['wallet_cash_rows']) \
+        if plan['wallet_cash_rows'] else 0
 
     ops_created = ops_skipped = holdings_created = ops_unapplied = 0
     if plan['investment_plan'] and source in ('revolut', 'revolut_bank'):
@@ -6783,6 +7040,7 @@ def run_bank_import(db, user_id, source, settings):
         'ops_skipped': ops_skipped,
         'holdings_created': holdings_created,
         'ops_unapplied': ops_unapplied,
+        'bank_feed_categorized': bank_feed_categorized,
     }
 
 
@@ -6795,6 +7053,12 @@ def bank_import_result_messages(source, result):
         + ' transactions.',
         'success',
     )]
+    if result.get('bank_feed_categorized'):
+        messages.append((
+            f"{label}: categorized {result['bank_feed_categorized']} Revolut bank-feed transactions "
+            'from the wallet export.',
+            'success',
+        ))
     if result['has_investments']:
         messages.append((
             f"Investments: created {result['ops_created']} operations"
@@ -7859,7 +8123,7 @@ def export_transactions():
 def export_categories():
     db = get_db()
     rows = fetch_categories_export_rows(db, current_user.id)
-    headers = ['NAME', 'CATEGORY_TYPE', 'ICON', 'COLOR']
+    headers = CATEGORY_EXPORT_HEADERS
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     payload = rows_to_csv_bytes(headers, rows)
     return send_file(
@@ -7898,7 +8162,7 @@ def export_full_zip():
     tx_rows = fetch_transactions_export_rows(db, current_user.id)
 
     headers_accounts = ACCOUNT_EXPORT_HEADERS
-    headers_categories = ['NAME', 'CATEGORY_TYPE', 'ICON', 'COLOR']
+    headers_categories = CATEGORY_EXPORT_HEADERS
     headers_rules = ['PATTERN', 'CATEGORY_NAME', 'CATEGORY_TYPE', 'MATCH_FIELD', 'IS_REGEX', 'PRIORITY']
 
     package_bytes = io.BytesIO()
@@ -8015,7 +8279,7 @@ def export_full_xlsx():
 
     write_sheet('Metadata', ['KEY', 'VALUE'], metadata_rows)
     write_sheet('Accounts', ACCOUNT_EXPORT_HEADERS, account_rows)
-    write_sheet('Categories', ['NAME', 'CATEGORY_TYPE', 'ICON', 'COLOR'], category_rows)
+    write_sheet('Categories', CATEGORY_EXPORT_HEADERS, category_rows)
     write_sheet('Rules', ['PATTERN', 'CATEGORY_NAME', 'CATEGORY_TYPE', 'MATCH_FIELD', 'IS_REGEX', 'PRIORITY'], rule_rows)
     write_sheet('Transactions', TRANSACTION_EXPORT_HEADERS, tx_rows)
 
@@ -8217,6 +8481,7 @@ def add_category():
         category_type = request.form['category_type']
         icon = request.form.get('icon', '📁').strip() or '📁'
         color = normalize_category_color(request.form.get('color'))
+        expense_group = normalize_expense_group(category_type, request.form.get('expense_group'))
 
         if not name:
             flash('Category name is required.', 'danger')
@@ -8224,8 +8489,9 @@ def add_category():
 
         db = get_db()
         db.execute(
-            'INSERT INTO categories (user_id, name, category_type, icon, color) VALUES (?, ?, ?, ?, ?)',
-            (current_user.id, name, category_type, icon, color)
+            '''INSERT INTO categories (user_id, name, category_type, icon, color, expense_group)
+               VALUES (?, ?, ?, ?, ?, ?)''',
+            (current_user.id, name, category_type, icon, color, expense_group)
         )
         db.commit()
         flash('Category created successfully!', 'success')
@@ -8250,20 +8516,42 @@ def edit_category(category_id):
         category_type = request.form['category_type']
         icon = request.form.get('icon', '📁').strip() or '📁'
         color = normalize_category_color(request.form.get('color'))
+        expense_group = normalize_expense_group(category_type, request.form.get('expense_group'))
 
         if not name:
             flash('Category name is required.', 'danger')
             return render_template('category_form.html', category=category)
 
         db.execute(
-            'UPDATE categories SET name = ?, category_type = ?, icon = ?, color = ? WHERE id = ? AND user_id = ?',
-            (name, category_type, icon, color, category_id, current_user.id)
+            '''UPDATE categories SET name = ?, category_type = ?, icon = ?, color = ?, expense_group = ?
+               WHERE id = ? AND user_id = ?''',
+            (name, category_type, icon, color, expense_group, category_id, current_user.id)
         )
         db.commit()
         flash('Category updated successfully!', 'success')
         return redirect(url_for('categories'))
 
     return render_template('category_form.html', category=category)
+
+
+@app.route('/categories/<int:category_id>/group', methods=['POST'])
+@login_required
+def set_category_group(category_id):
+    """Change only an expense category's group, from the Categories list; back at
+    the same row, so a run of categories is quick to file."""
+    db = get_db()
+    category = db.execute('SELECT category_type FROM categories WHERE id = ? AND user_id = ?',
+                          (category_id, current_user.id)).fetchone()
+    expense_group = request.form.get('expense_group')
+    if not category or category['category_type'] != 'expense':
+        flash('Expense category not found.', 'danger')
+    elif expense_group and not normalize_expense_group('expense', expense_group):
+        flash('Invalid expense group.', 'danger')
+    else:
+        db.execute('UPDATE categories SET expense_group = ? WHERE id = ? AND user_id = ?',
+                   (normalize_expense_group('expense', expense_group), category_id, current_user.id))
+        db.commit()
+    return redirect(url_for('categories', _anchor=f'category-{category_id}'))
 
 
 @app.route('/categories/<int:category_id>/delete', methods=['POST'])
@@ -8487,7 +8775,7 @@ def api_auto_categorize_all():
     # Get all uncategorized transactions
     transactions = db.execute('''
         SELECT id, description, payee, amount FROM transactions
-        WHERE user_id = ? AND category_id IS NULL
+        WHERE user_id = ? AND category_id IS NULL AND amount <> 0
     ''', (current_user.id,)).fetchall()
 
     rules = load_category_rules(db, current_user.id)
@@ -8674,6 +8962,8 @@ def reports():
     summary = cash_flow_summary([row for row in chart_data if row['month'] in period['months']])
     expense_categories = category_totals(db, uid, base_currency, period['months'])
     income_categories = category_totals(db, uid, base_currency, period['months'], 'income')
+    split = income_split(summary, expense_categories)
+    savings = savings_destinations(db, uid, base_currency, period['months'], summary['savings'])
 
     top_payees = []
     if period['months']:
@@ -8699,6 +8989,8 @@ def reports():
                            yearly=yearly_cash_flow(db, uid, base_currency, current_month),
                            expense_categories=expense_categories,
                            income_categories=income_categories,
+                           split=split,
+                           savings=savings,
                            top_payees=top_payees,
                            current_month=current_month,
                            base_currency=base_currency)

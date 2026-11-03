@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from '_macros.html' import income_split_card, savings_card %}
 
 {% block title %}Overview - Personal Finance{% endblock %}
 
@@ -30,6 +31,14 @@
                 No cash accounts yet
                 {% endfor %}
             </small>
+            {% set usual_months, essential_months = liquidity_months %}
+            {% if usual_months is not none %}
+            <div class="small mt-2" title="Liquidity divided by your average monthly spending over the {{ period.label | lower }}, without extraordinary spending; essentials are fixed + optimizable spending.">
+                <i class="bi bi-hourglass-split text-muted"></i>
+                <strong>{{ '%.1f' % usual_months }} months</strong> <span class="text-muted">of usual spending</span>
+                {% if essential_months is not none %}&middot; <strong>{{ '%.1f' % essential_months }}</strong> <span class="text-muted">of essentials</span>{% endif %}
+            </div>
+            {% endif %}
         </div>
     </div>
     <div class="col-md-4">
@@ -53,7 +62,7 @@
                 </div>
                 <div class="stat-icon bg-secondary bg-opacity-10 text-secondary"><i class="bi bi-bank"></i></div>
             </div>
-            <small class="text-muted">Liquidity + investments (a cash account linked to a holding counts once)</small>
+            <small class="text-muted">Liquidity + investments (money market funds and cash accounts linked to a holding count once)</small>
         </div>
     </div>
 </div>
@@ -71,6 +80,7 @@
             <div class="stat-label">Income / month</div>
             <div class="stat-value text-success">{{ format_currency(year_summary.avg_income, base_currency) }}</div>
             <small class="text-muted">{{ format_currency(year_summary.income, base_currency) }} in total</small>
+            <small class="text-muted d-block">Last 3 months: <strong class="text-body">{{ format_currency(recent_summary.avg_income, base_currency) }}</strong> / month</small>
         </div>
     </div>
     <div class="col-6 col-xl-3">
@@ -78,6 +88,7 @@
             <div class="stat-label">Spending / month</div>
             <div class="stat-value text-danger">{{ format_currency(year_summary.avg_expenses, base_currency) }}</div>
             <small class="text-muted">{{ format_currency(year_summary.expenses, base_currency) }} in total</small>
+            <small class="text-muted d-block">Last 3 months: <strong class="text-body">{{ format_currency(recent_summary.avg_expenses, base_currency) }}</strong> / month</small>
         </div>
     </div>
     <div class="col-6 col-xl-3">
@@ -85,6 +96,7 @@
             <div class="stat-label">Saved / month</div>
             <div class="stat-value {{ balance_class(year_summary.avg_savings) }}">{{ format_currency(year_summary.avg_savings, base_currency) }}</div>
             <small class="text-muted">{{ format_currency(year_summary.savings, base_currency) }} in total</small>
+            <small class="text-muted d-block">Last 3 months: <strong class="text-body">{{ format_currency(recent_summary.avg_savings, base_currency) }}</strong> / month</small>
         </div>
     </div>
     <div class="col-6 col-xl-3">
@@ -94,6 +106,7 @@
                 {% if year_summary.savings_rate is none %}n/a{% else %}{{ '%.0f' % year_summary.savings_rate }}%{% endif %}
             </div>
             <small class="text-muted">of income kept</small>
+            <small class="text-muted d-block">Last 3 months: <strong class="text-body">{% if recent_summary.savings_rate is none %}n/a{% else %}{{ '%.0f' % recent_summary.savings_rate }}%{% endif %}</strong></small>
         </div>
     </div>
 </div>
@@ -106,6 +119,11 @@
         <span>Saved <strong class="{{ balance_class(this_month.savings) }}">{{ format_currency(this_month.savings, base_currency) }}</strong></span>
         <span class="text-muted">vs. {{ format_currency(year_summary.avg_expenses, base_currency) }} average spending</span>
     </div>
+</div>
+
+<div class="row g-3 mb-3">
+    <div class="col-lg-7">{{ income_split_card(split, base_currency) }}</div>
+    <div class="col-lg-5">{{ savings_card(savings, year_summary, base_currency) }}</div>
 </div>
 
 <div class="row g-3 mb-4">
@@ -130,7 +148,7 @@
                             <span class="text-muted">&middot; {{ '%.0f' % cat.share_pct }}%</span></span>
                     </div>
                     <div class="progress" style="height: 6px;" role="presentation">
-                        <div class="progress-bar" style="width: {{ '%.1f' % cat.share_pct }}%; background-color: {{ cat.color }};"></div>
+                        <div class="progress-bar" style="width: {{ '%.1f' % ([cat.share_pct, 0] | max) }}%; background-color: {{ cat.color }};"></div>
                     </div>
                 </div>
                 {% endfor %}
@@ -248,12 +266,18 @@
         <a href="{{ url_for('accounts') }}" class="btn btn-sm btn-outline-primary">Accounts</a>
     </div>
     <div class="card-body">
-        {% if accounts %}
+        {% if accounts or liquid_funds %}
         <div class="row row-cols-1 row-cols-md-2 row-cols-xl-4 g-2">
             {% for account in accounts %}
             <div class="col d-flex justify-content-between border-bottom pb-1">
                 <span>{{ account.name }}</span>
                 <span class="{{ balance_class(account.calculated_balance) }}">{{ format_currency(account.calculated_balance, account.currency) }}</span>
+            </div>
+            {% endfor %}
+            {% for fund in liquid_funds %}
+            <div class="col d-flex justify-content-between border-bottom pb-1">
+                <span>{{ fund.asset_name }} <span class="badge text-bg-light">{{ fund.asset_class }}</span></span>
+                <span class="{{ balance_class(fund.current_value) }}">{{ format_currency(fund.current_value, fund.currency) }}</span>
             </div>
             {% endfor %}
         </div>

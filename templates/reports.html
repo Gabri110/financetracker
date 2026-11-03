@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from '_macros.html' import income_split_card, savings_card %}
 
 {% block title %}Income &amp; Spending - Personal Finance{% endblock %}
 
@@ -30,6 +31,9 @@
 <div class="page-header d-flex flex-wrap justify-content-between align-items-center gap-2">
     <h1 class="mb-0"><i class="bi bi-bar-chart"></i> Income &amp; Spending</h1>
     <ul class="nav nav-pills">
+        <li class="nav-item">
+            <a class="nav-link {% if period.key == '3m' %}active{% endif %}" href="{{ url_for('reports', period='3m') }}">Last 3 months</a>
+        </li>
         <li class="nav-item">
             <a class="nav-link {% if period.key == '12m' %}active{% endif %}" href="{{ url_for('reports', period='12m') }}">Last 12 months</a>
         </li>
@@ -79,6 +83,11 @@
             <small class="text-muted">of income kept</small>
         </div>
     </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-lg-7">{{ income_split_card(split, base_currency, 1) }}</div>
+    <div class="col-lg-5">{{ savings_card(savings, summary, base_currency, 1) }}</div>
 </div>
 
 <div class="card mb-4">

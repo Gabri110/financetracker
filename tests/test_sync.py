@@ -1193,6 +1193,48 @@ def test_a_fund_move_from_both_revolut_feeds_is_booked_once(db, user_id):
     assert (holding['avg_cost'], holding['current_price']) == (2440, 2442)
 
 
+def test_the_wallet_sync_categorizes_the_revolut_bank_feed(db, user_id):
+    def category(name, category_type):
+        return db.execute('INSERT INTO categories (user_id, name, category_type) VALUES (?, ?, ?)',
+                          (user_id, name, category_type)).lastrowid
+    groceries, restaurants, shopping = (category('Alimentación', 'expense'), category('Restaurantes', 'expense'),
+                                        category('Compras', 'expense'))
+    category('Transferencias', 'transfer')
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    wallet_settings = {'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR']}
+    write_source_file('revolut', '2026_03_02_sync.csv', sync_connectors.revolut_transactions_to_csv(
+        [revolut_tx('l1', -350, 2)], {})[0])
+    import_with_settings(db, user_id, 'revolut', dict(wallet_settings))
+    save_setting(db, user_id, 'enable_banking.revolut_bank', CONSENT)
+
+    write_source_file('revolut_bank', '2026_03_06_api.csv', revolut_bank_csv(
+        fund_transfer('b1', '10.00', 'DBIT', 3, 'Coffee Place'),
+        fund_transfer('b2', '10.00', 'DBIT', 3, 'Bakery Lane'),
+        fund_transfer('b3', '5.00', 'CRDT', 4, 'From a friend'),
+        fund_transfer('b4', '7.00', 'DBIT', 4, 'Shop'),
+    ))
+    import_with_settings(db, user_id, 'revolut_bank', revolut_bank_settings(cash_id))
+    db.execute("UPDATE transactions SET category_id = ? WHERE id_transaction LIKE 'rvb%b4'", (groceries,))
+
+    # The wallet books the same moves a day later, with Revolut's categories.
+    write_source_file('revolut', '2026_03_06_sync.csv', sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('w1', -1000, 4, description='Bakery Lane', category='groceries'),
+        revolut_tx('w2', -1000, 4, description='Coffee Place', category='restaurants'),
+        revolut_tx('w3', 500, 5, type='TRANSFER', description='From a friend', category='transfers'),
+        revolut_tx('w4', -700, 5, category='shopping'),
+    ], {})[0])
+    result = import_with_settings(db, user_id, 'revolut', dict(wallet_settings))
+
+    assert result['bank_feed_categorized'] == 2
+    by_text = {row['description']: row['category_id'] for row in db.execute(
+        "SELECT description, category_id FROM transactions WHERE id_transaction LIKE 'rvb%'")}
+    # A category of another type (transfers on an income) and one set by hand stay as they are.
+    assert by_text == {'Coffee Place': restaurants, 'Bakery Lane': groceries, 'From a friend': None,
+                       'Shop': groceries}
+    assert shopping not in by_text.values()
+    assert len(transaction_rows(db)) == 5
+
+
 def test_a_bank_connection_without_accounts_is_not_kept(client, db, user_id, enable_banking, monkeypatch):
     # Restricted mode: the bank's accounts weren't linked to the app in the Control Panel.
     monkeypatch.setattr(enable_banking, 'create_session', lambda code: {**CONSENT, 'accounts': []})

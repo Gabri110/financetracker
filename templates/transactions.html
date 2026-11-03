@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from '_macros.html' import transaction_amount %}
+{% from '_macros.html' import transaction_amount, category_optgroups %}
 
 {% block title %}Transactions - Personal Finance{% endblock %}
 
@@ -88,10 +88,26 @@
 <!-- Transactions Table -->
 {% if transactions %}
 <div class="card">
+    <form id="bulk-category-form" action="{{ url_for('set_transactions_category', **request.args) }}" method="POST"
+          class="card-header d-flex flex-wrap align-items-center gap-2">
+        <span class="text-muted small me-auto" id="bulk-selected-count">Tick transactions to change their category together</span>
+        <select class="form-select form-select-sm w-auto" name="category_id" aria-label="New category" required>
+            <option value="" disabled selected>Category…</option>
+            <option value="none">Uncategorized</option>
+            {{ category_optgroups(categories) }}
+        </select>
+        <button type="submit" class="btn btn-sm btn-primary" id="bulk-category-apply" disabled>
+            <i class="bi bi-tags"></i> Apply to selected
+        </button>
+    </form>
     <div class="table-responsive">
         <table class="table table-hover mb-0">
             <thead>
                 <tr>
+                    <th class="text-center" style="width: 1%">
+                        <input class="form-check-input" type="checkbox" id="bulk-select-all"
+                               aria-label="Select all on this page">
+                    </th>
                     <th>Date</th>
                     <th>Description</th>
                     <th>Category</th>
@@ -103,6 +119,10 @@
             <tbody>
                 {% for trans in transactions %}
                 <tr>
+                    <td class="text-center">
+                        <input class="form-check-input bulk-select" type="checkbox" name="transaction_ids"
+                               value="{{ trans.id }}" form="bulk-category-form" aria-label="Select">
+                    </td>
                     <td>{{ trans.date }}</td>
                     <td>
                         <strong>{{ trans.payee or trans.description or 'No description' }}</strong>
@@ -111,12 +131,14 @@
                         {% endif %}
                     </td>
                     <td>
-                        {% if trans.category_name %}
-                        <span class="category-icon">{{ trans.category_icon }}</span>
-                        {{ trans.category_name }}
-                        {% else %}
-                        <span class="text-muted">Uncategorized</span>
-                        {% endif %}
+                        <form action="{{ url_for('set_transaction_category', transaction_id=trans.id, **request.args) }}"
+                              method="POST">
+                            <select class="form-select form-select-sm {% if not trans.category_id %}text-muted{% endif %}"
+                                    name="category_id" aria-label="Category" onchange="this.form.submit()">
+                                <option value="" {% if not trans.category_id %}selected{% endif %}>Uncategorized</option>
+                                {{ category_optgroups(categories, trans.category_id) }}
+                            </select>
+                        </form>
                     </td>
                     <td>{{ trans.account_name }}</td>
                     <td class="text-end">
@@ -179,4 +201,46 @@
     </div>
 </div>
 {% endif %}
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    (function () {
+        const form = document.getElementById('bulk-category-form');
+        if (!form) {
+            return;
+        }
+        const boxes = Array.from(document.querySelectorAll('.bulk-select'));
+        const selectAll = document.getElementById('bulk-select-all');
+        const count = document.getElementById('bulk-selected-count');
+        const apply = document.getElementById('bulk-category-apply');
+        const hint = count.textContent;
+        let lastClicked = null;
+
+        function syncState() {
+            const selected = boxes.filter(function (box) { return box.checked; }).length;
+            count.textContent = selected ? selected + ' selected' : hint;
+            apply.disabled = selected === 0;
+            selectAll.checked = selected > 0 && selected === boxes.length;
+            selectAll.indeterminate = selected > 0 && selected < boxes.length;
+        }
+
+        selectAll.addEventListener('change', function () {
+            boxes.forEach(function (box) { box.checked = selectAll.checked; });
+            syncState();
+        });
+        boxes.forEach(function (box, index) {
+            box.addEventListener('click', function (event) {
+                // Shift-click ticks (or unticks) every row since the last one clicked.
+                if (event.shiftKey && lastClicked !== null) {
+                    const [from, to] = [Math.min(lastClicked, index), Math.max(lastClicked, index)];
+                    boxes.slice(from, to + 1).forEach(function (other) { other.checked = box.checked; });
+                }
+                lastClicked = index;
+                syncState();
+            });
+        });
+        syncState();
+    })();
+</script>
 {% endblock %}

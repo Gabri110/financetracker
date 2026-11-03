@@ -78,6 +78,15 @@ folders) on the `/data` volume.
   shows as a warning.
 - Use `Decimal` for money/quantity math (see the `DECIMAL_*` constants), not float.
 
+### Spending groups, savings, liquidity
+- Expense categories carry `expense_group` (`EXPENSE_GROUPS`: fixed, optimizable, discretionary,
+  extraordinary; NULL = none, set on the Categories page). `income_split` splits a period's income
+  into the groups (its `category_totals`, so net of refunds), "Not classified" and what was saved.
+- `savings_destinations`: the period's savings per asset class (buys + deposits - sales - withdrawals
+  of the Investments page's holdings); the rest is "Kept as cash", negative when more was invested.
+- `liquidity_in_months`: the Overview's liquidity over the last 12 months' monthly spending without
+  the extraordinary, and over fixed + optimizable alone ("essentials").
+
 ### Imports
 - Bank parsers (`parse_revolut_csv`, `parse_trade_republic_csv`, `parse_b100_csv`,
   `parse_edenred_xlsx`, `parse_iberia_cards_xlsx`, `parse_mintos_xlsx`) read files from
@@ -116,6 +125,9 @@ folders) on the `/data` volume.
   value is that account's balance and its return the income in `linked_category_id`
   (`get_linked_cash_components`), plus its own dividend operations. Its % is on the account's
   average balance since its first transaction (`get_average_account_balance`).
+- `LIQUID_ASSET_CLASSES` (Money Market Fund) are liquidity too: the overview's Liquidity and
+  Cash accounts include them, they stay investments everywhere else, and net worth counts
+  them once (like a linked cash account).
 - See `ROADMAP.md` for known gaps (transfers, refunds, Mintos withdrawals).
 
 ### Bank import & Sync page
@@ -128,7 +140,10 @@ folders) on the `/data` volume.
   accounts share one IBAN, so they map by "IBAN CUR", `key_by_currency`) books the
   cash from its from-date, which its first import sets to the wallet sync's newest day
   (`revolut_wallet_last_date`; that day's rows already booked are dropped one for one); from then
-  the wallet cURL (`revolut`, ids `rev_`) skips cash rows and only adds the fund pockets. Fund
+  the wallet cURL (`revolut`, ids `rev_`) skips cash rows and only adds the fund pockets. The bank
+  feed brings no category: each wallet import gives uncategorized `rvb_` income/expenses the
+  category of the same move in the wallet files (any day or currency, same signed amount, ±3 days;
+  `categorize_bank_feed_from_wallet`), if it is of the row's type. Fund
   transfers in the bank feed become fund ops too (`parse_revolut_bank_csv`); a move booked by
   both feeds (same holding, type, amount, ±3 days) is booked once (`import_revolut_fund_ops`). Connectors
   write a CSV in the parser's format into the source folder, then `run_bank_import` runs
@@ -161,6 +176,11 @@ folders) on the `/data` volume.
   Revolut cURL (used once, never stored), `~/.pytr/` (pytr's phone, PIN and cookies), the
   Enable Banking `.pem`, `instance/secret_key`. The local `.claude/settings.json` denies Claude
   Read access to them; `.git/hooks/pre-commit` refuses data and key files.
+- `.git/hooks/pre-push` (local, not versioned) runs `.git/hooks/scan_push.py` on the commits
+  being pushed: values from `finance.db`/`data/raw` and personal-data patterns not listed in
+  `scan_push.reviewed.json` refuse the push (it caught real names copied into test fixtures).
+  Show the user the NEW hits; record them (`--save-reviewed`) or push with `--no-verify` only on
+  their say-so.
 
 ## Security model
 

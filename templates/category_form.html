@@ -42,6 +42,17 @@
                         </div>
                     </div>
 
+                    <div class="mb-3" id="expense-group-field">
+                        <label for="expense_group" class="form-label">Spending group</label>
+                        <select class="form-select" id="expense_group" name="expense_group">
+                            <option value="">No group</option>
+                            {% for key, group in expense_groups.items() %}
+                            <option value="{{ key }}" {% if category and category.expense_group == key %}selected{% endif %}>{{ group.label }} &mdash; {{ group.hint }}</option>
+                            {% endfor %}
+                        </select>
+                        <div class="form-text">The Overview splits your income into these groups and what you save.</div>
+                    </div>
+
                     <div class="mb-3">
                         <label for="icon" class="form-label">Icon (Emoji)</label>
                         <input type="text" class="form-control" id="icon" name="icon"
@@ -111,6 +122,15 @@
 function setIcon(emoji) {
     document.getElementById('icon').value = emoji;
 }
+
+// Only expense categories have a spending group.
+function syncGroupField() {
+    document.getElementById('expense-group-field').hidden = !document.getElementById('type_expense').checked;
+}
+document.querySelectorAll('input[name="category_type"]').forEach(function(radio) {
+    radio.addEventListener('change', syncGroupField);
+});
+syncGroupField();
 
 // Sync color picker with text input
 document.getElementById('color').addEventListener('input', function() {

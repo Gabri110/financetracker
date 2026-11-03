@@ -13,6 +13,91 @@
 {% endfor %}
 {% endmacro %}
 
+{% macro percent(value, decimals) %}{% if value is none %}n/a{% else %}{{ ('%.' ~ decimals ~ 'f') % value }}%{% endif %}{% endmacro %}
+
+{# Up to `limit` names, then how many more. #}
+{% macro name_list(names, limit=4) %}{{ names[:limit] | join(', ') }}{% if names | length > limit %} +{{ names | length - limit }} more{% endif %}{% endmacro %}
+
+{# Where a period's income went (income_split): the spending groups and what was
+   saved on one bar, then each part per month and as a % of income. #}
+{% macro income_split_card(split, base_currency, decimals=0) %}
+<div class="card h-100">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="bi bi-pie-chart"></i> Where income goes <small class="text-muted fw-normal">&middot; % of income</small></span>
+        <a href="{{ url_for('categories') }}" class="small fw-normal">Spending groups <i class="bi bi-arrow-right"></i></a>
+    </div>
+    <div class="card-body">
+        {% if split | selectattr('total') | list %}
+        <div class="progress-stacked split-bar mb-3" aria-hidden="true">
+            {% for part in split if part.bar_pct > 0 %}
+            <div class="progress" style="width: {{ '%.2f' % part.bar_pct }}%;"
+                 title="{{ part.label }}: {{ format_currency(part.monthly_avg, base_currency) }} / month, {{ percent(part.income_pct, decimals) }} of income">
+                <div class="progress-bar" style="background-color: {{ part.color }};"></div>
+            </div>
+            {% endfor %}
+        </div>
+        <table class="table table-sm align-middle mb-0">
+            <thead>
+                <tr><th>Group</th><th class="text-end">Per month</th><th class="text-end">% of income</th></tr>
+            </thead>
+            <tbody>
+                {% for part in split %}
+                <tr>
+                    <td>
+                        <span class="legend-dot" style="background-color: {{ part.color }};"></span>{{ part.label }}
+                        <div class="small text-muted">
+                            {% if part.categories %}{{ name_list(part.categories | map(attribute='name') | list) }}{% else %}{{ part.hint }}{% endif %}
+                        </div>
+                    </td>
+                    <td class="text-end text-nowrap">{{ format_currency(part.monthly_avg, base_currency) }}</td>
+                    <td class="text-end">{{ percent(part.income_pct, decimals) }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <div class="empty-state py-4"><p>No income or spending in this period.</p></div>
+        {% endif %}
+    </div>
+</div>
+{% endmacro %}
+
+{# Where a period's savings went (savings_destinations): each destination per month
+   and as a % of what was saved. #}
+{% macro savings_card(destinations, summary, base_currency, decimals=0) %}
+<div class="card h-100">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="bi bi-piggy-bank"></i> Where savings go <small class="text-muted fw-normal">&middot; % of savings</small></span>
+        <a href="{{ url_for('investments') }}" class="small fw-normal">Investments <i class="bi bi-arrow-right"></i></a>
+    </div>
+    <div class="card-body">
+        {% if summary.income or summary.expenses %}
+        {% if summary.savings <= 0 %}
+        <p class="small text-muted">Nothing was saved in this period (spending took all the income), so there are no shares to show.</p>
+        {% endif %}
+        {% for dest in destinations %}
+        <div class="mb-2">
+            <div class="d-flex justify-content-between gap-2 small">
+                <span>{{ dest.name }}{% if dest.liquid %} <span class="badge text-bg-light">liquid</span>{% endif %}</span>
+                <span class="text-nowrap"><strong class="{% if dest.total < 0 %}text-danger{% endif %}">{{ format_currency(dest.monthly_avg, base_currency) }}</strong> / month
+                    {% if dest.savings_pct is not none %}<span class="text-muted">&middot; {{ percent(dest.savings_pct, decimals) }}</span>{% endif %}</span>
+            </div>
+            <div class="progress" style="height: 6px;" role="presentation">
+                <div class="progress-bar" style="width: {{ '%.1f' % ([[dest.savings_pct or 0, 0] | max, 100] | min) }}%; background-color: {{ saved_color }};"></div>
+            </div>
+            <div class="small text-muted">{% if dest.holdings %}{{ name_list(dest.holdings, 3) }}{% else %}{{ dest.hint or '' }}{% endif %}</div>
+        </div>
+        {% endfor %}
+        {% if destinations | selectattr('total', 'lt', 0) | list %}
+        <p class="small text-muted mb-0 mt-3">Negative: money taken out (investments sold or withdrawn, or cash spent on investing).</p>
+        {% endif %}
+        {% else %}
+        <div class="empty-state py-4"><p>No income or spending in this period.</p></div>
+        {% endif %}
+    </div>
+</div>
+{% endmacro %}
+
 {# A transaction's effect on its account, signed: income +, expense -, transfers
    by their own sign (+ in, - out). Transfers are neither colour. #}
 {% macro transaction_amount(trans, income_class='transaction-income', expense_class='transaction-expense', tag='strong') %}

@@ -127,3 +127,84 @@ def test_transactions_can_be_filtered_to_uncategorized(client, db, user_id):
     db.commit()
     html = client.get('/transactions?category_id=none').get_data(as_text=True)
     assert 'NoCategoryShop' in html and 'CategorizedShop' not in html
+
+
+def test_category_can_be_changed_from_the_transactions_list(client, db, user_id):
+    account_id = make_account(db, user_id)
+    category = db.execute('SELECT id FROM categories WHERE user_id = ? LIMIT 1', (user_id,)).fetchone()['id']
+    tid = db.execute(
+        "INSERT INTO transactions (user_id, account_id, transaction_type, amount, payee, date) "
+        "VALUES (?, ?, 'expense', 5, 'Shop', '2026-03-02')", (user_id, account_id)).lastrowid
+    db.commit()
+    response = client.post(f'/transactions/{tid}/category?category_id=none', data={'category_id': category})
+    assert response.status_code == 302 and 'category_id=none' in response.headers['Location']
+    assert db.execute('SELECT category_id FROM transactions WHERE id = ?', (tid,)).fetchone()[0] == category
+    client.post(f'/transactions/{tid}/category', data={'category_id': ''})
+    assert db.execute('SELECT category_id FROM transactions WHERE id = ?', (tid,)).fetchone()[0] is None
+
+
+def test_category_can_be_changed_on_several_transactions_at_once(client, db, user_id):
+    account_id = make_account(db, user_id)
+    other_account = make_account(db, user_id, name='Savings')
+    category = db.execute('SELECT id FROM categories WHERE user_id = ? LIMIT 1', (user_id,)).fetchone()['id']
+
+    def insert(account, trans_type, amount):
+        return db.execute(
+            "INSERT INTO transactions (user_id, account_id, transaction_type, amount, payee, date) "
+            "VALUES (?, ?, ?, ?, 'Shop', '2026-03-02')", (user_id, account, trans_type, amount)).lastrowid
+
+    first, second, untouched = insert(account_id, 'expense', 5), insert(account_id, 'expense', 7), insert(account_id, 'expense', 9)
+    out_leg, in_leg = insert(account_id, 'transfer', -20), insert(other_account, 'transfer', 20)
+    db.execute('UPDATE transactions SET transfer_peer_id = ? WHERE id = ?', (in_leg, out_leg))
+    db.execute('UPDATE transactions SET transfer_peer_id = ? WHERE id = ?', (out_leg, in_leg))
+    db.commit()
+
+    def categories():
+        return dict(db.execute('SELECT id, category_id FROM transactions').fetchall())
+
+    response = client.post('/transactions/category?page=2', data={
+        'category_id': category, 'transaction_ids': [first, second, out_leg, 99999]})
+    assert response.status_code == 302 and 'page=2' in response.headers['Location']
+    assert categories() == {first: category, second: category, untouched: None, out_leg: category, in_leg: category}
+
+    client.post('/transactions/category', data={'category_id': 'none', 'transaction_ids': [first, in_leg]})
+    assert categories() == {first: None, second: category, untouched: None, out_leg: None, in_leg: None}
+
+    client.post('/transactions/category', data={'category_id': category})  # nothing ticked: no change
+    assert categories()[first] is None
+
+
+def test_expense_categories_get_a_spending_group(client, db, user_id):
+    def group(name):
+        return db.execute('SELECT expense_group FROM categories WHERE user_id = ? AND name = ?',
+                          (user_id, name)).fetchone()[0]
+
+    # The default expense categories come with one.
+    assert group('Housing') == 'fixed' and group('Groceries') == 'optimizable' and group('Dining Out') == 'discretionary'
+    client.post('/categories/add', data={'name': 'Rent', 'category_type': 'expense', 'expense_group': 'fixed'})
+    client.post('/categories/add', data={'name': 'Bonus', 'category_type': 'income', 'expense_group': 'fixed'})
+    client.post('/categories/add', data={'name': 'Odd', 'category_type': 'expense', 'expense_group': 'nonsense'})
+    assert (group('Rent'), group('Bonus'), group('Odd')) == ('fixed', None, None)
+
+    rent = db.execute("SELECT id FROM categories WHERE user_id = ? AND name = 'Rent'", (user_id,)).fetchone()[0]
+    response = client.post(f'/categories/{rent}/group', data={'expense_group': 'discretionary'})
+    assert response.status_code == 302 and response.headers['Location'].endswith(f'/categories#category-{rent}')
+    assert group('Rent') == 'discretionary'
+    client.post(f'/categories/{rent}/group', data={'expense_group': 'nonsense'})
+    assert group('Rent') == 'discretionary'
+    client.post(f'/categories/{rent}/group', data={'expense_group': ''})
+    assert group('Rent') is None
+
+    bonus = db.execute("SELECT id FROM categories WHERE user_id = ? AND name = 'Bonus'", (user_id,)).fetchone()[0]
+    client.post(f'/categories/{bonus}/group', data={'expense_group': 'fixed'})
+    assert group('Bonus') is None
+
+    page = client.get('/categories').get_data(as_text=True)
+    assert '2 expense categories have no group yet' in page
+    assert f'id="category-{rent}"' in page and 'aria-label="Spending group of Rent"' in page
+
+    client.post(f'/categories/{rent}/edit', data={'name': 'Rent', 'category_type': 'expense', 'expense_group': 'optimizable'})
+    assert group('Rent') == 'optimizable'
+    assert 'value="optimizable" selected' in client.get(f'/categories/{rent}/edit').get_data(as_text=True)
+    client.post(f'/categories/{rent}/edit', data={'name': 'Rent', 'category_type': 'income', 'expense_group': 'optimizable'})
+    assert group('Rent') is None  # only expense categories have one

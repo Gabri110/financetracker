@@ -228,6 +228,21 @@
             margin-right: 0.5rem;
         }
 
+        /* Parts of a whole on one bar (where income goes), a 2px gap between them. */
+        .split-bar {
+            --bs-progress-height: 14px;
+            --bs-progress-bg: transparent;
+            gap: 2px;
+        }
+
+        .legend-dot {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            margin-right: 0.4rem;
+        }
+
         .form-control:focus, .form-select:focus {
             border-color: var(--accent-color);
             box-shadow: 0 0 0 0.2rem rgba(52, 152, 219, 0.25);

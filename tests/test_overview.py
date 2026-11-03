@@ -5,10 +5,11 @@ from datetime import datetime
 import pytest
 
 import app as ft
-from tests.helpers import make_account, make_holding, make_investment_account
+from tests.helpers import add_operation, make_account, make_holding, make_investment_account
 
 YEAR = datetime.now().year
 CURRENT = datetime.now().strftime('%Y-%m')
+LAST_MONTH = ft.shift_month(CURRENT, -1)
 
 
 def add_tx(db, user_id, account_id, transaction_type, amount, month, category_id=None):
@@ -20,9 +21,10 @@ def add_tx(db, user_id, account_id, transaction_type, amount, month, category_id
     db.commit()
 
 
-def add_category(db, user_id, name, category_type):
+def add_category(db, user_id, name, category_type, expense_group=None):
     category_id = db.execute(
-        'INSERT INTO categories (user_id, name, category_type) VALUES (?, ?, ?)', (user_id, name, category_type),
+        'INSERT INTO categories (user_id, name, category_type, expense_group) VALUES (?, ?, ?, ?)',
+        (user_id, name, category_type, expense_group),
     ).lastrowid
     db.commit()
     return category_id
@@ -116,12 +118,18 @@ def test_years_average_their_complete_months(client, db, user_id):
     assert ft.cash_flow_period(db, user_id, 'nonsense', CURRENT)['key'] == '12m'
 
 
-def test_top_categories_gather_the_rest_as_other():
-    categories = [{'name': str(n), 'icon': '', 'color': '', 'total': n, 'monthly_avg': n, 'share_pct': n}
-                  for n in (40, 30, 20, 10)]
-    top = ft.top_categories(categories, 3)
-    assert [(c['name'], c['total']) for c in top] == [('40', 40), ('30', 30), ('Other', 30)]
-    assert ft.top_categories(categories, 4) == categories
+def test_overview_lists_every_spending_category(client, db, user_id):
+    account_id = make_account(db, user_id)
+    month = ft.shift_month(CURRENT, -1)
+    for n in range(1, 11):
+        add_tx(db, user_id, account_id, 'expense', n * 10, month, add_category(db, user_id, f'Spend {n}', 'expense'))
+    # Refunded more than spent: listed with its negative total, not hidden in a sum.
+    add_tx(db, user_id, account_id, 'income', 30, month, add_category(db, user_id, 'Refunded', 'expense'))
+
+    page = client.get('/dashboard').get_data(as_text=True)
+    assert all(f'Spend {n}</span>' in page for n in range(1, 11))
+    assert 'Refunded</span>' in page and '€-30.00' in page
+    assert 'Other</span>' not in page
 
 
 def test_income_and_spending_pages_render(client, db, user_id):
@@ -182,3 +190,158 @@ def test_liquidity_is_the_cash_accounts_in_euros_by_currency(client, db, user_id
     # 500 EUR + 100 USD at the test rate of 0.9.
     assert 'stat-value stat-value-lg text-success">€590.00</div>' in page
     assert '€500.00 &middot;' in page and '$100.00 (&asymp; €90.00)' in page
+
+
+def test_last_3_months_average_beside_the_year(client, db, user_id):
+    account_id = make_account(db, user_id)
+    add_tx(db, user_id, account_id, 'expense', 1200, ft.shift_month(CURRENT, -6))
+    add_tx(db, user_id, account_id, 'expense', 900, ft.shift_month(CURRENT, -2))
+    add_tx(db, user_id, account_id, 'expense', 5000, CURRENT)  # in progress: left out
+
+    period = ft.cash_flow_period(db, user_id, '3m', CURRENT)
+    assert period['key'] == '3m' and period['label'] == 'Last 3 months'
+    assert period['months'] == ft.month_span(ft.shift_month(CURRENT, -3), ft.shift_month(CURRENT, -1))
+
+    page = client.get('/dashboard').get_data(as_text=True)
+    # The year averages 2,100 over 6 months; the last 3 months 900 over 3.
+    assert '€350.00</div>' in page
+    assert 'Last 3 months: <strong class="text-body">€300.00</strong> / month' in page
+
+    page = client.get('/reports?period=3m').get_data(as_text=True)
+    assert 'active" href="/reports?period=3m"' in page
+    assert '€300.00 / month' in page
+
+
+def test_money_market_funds_are_liquidity_counted_once(client, db, user_id):
+    cash_id = make_account(db, user_id, 'Main')
+    add_tx(db, user_id, cash_id, 'income', 500, CURRENT)
+    account_id = make_investment_account(db, user_id)
+    make_holding(db, user_id, account_id, 'ETF', 10, 100, 110, name='World ETF')
+    make_holding(db, user_id, account_id, 'Money Market Fund', 1, 180, 200, name='Fund EUR')
+    make_holding(db, user_id, account_id, 'Money Market Fund', 1, 100, 100, currency='USD', name='Fund USD')
+
+    page = client.get('/dashboard').get_data(as_text=True)
+    # Liquidity: 500 cash + 200 EUR fund + 100 USD fund at the test rate of 0.9.
+    assert 'stat-value stat-value-lg text-success">€790.00</div>' in page
+    assert '€700.00 &middot;' in page and '$100.00 (&asymp; €90.00)' in page
+    # Still investments: 1,100 ETF + 290 in funds.
+    assert 'stat-value stat-value-lg text-primary">€1,390.00</div>' in page
+    # Net worth counts the funds once: 790 + 1,390 - 290.
+    assert 'Net worth</div>\n                    <div class="stat-value stat-value-lg">€1,890.00</div>' in page
+    assert 'Fund USD <span class="badge text-bg-light">Money Market Fund</span>' in page
+
+
+def last_month_split(db, user_id):
+    summary = ft.cash_flow_summary(ft.monthly_cash_flow(db, user_id, 'EUR', [LAST_MONTH]))
+    return summary, ft.income_split(summary, ft.category_totals(db, user_id, 'EUR', [LAST_MONTH]))
+
+
+def test_income_splits_into_spending_groups_and_what_is_saved(client, db, user_id):
+    account_id = make_account(db, user_id)
+    add_tx(db, user_id, account_id, 'income', 3000, LAST_MONTH, add_category(db, user_id, 'Pay', 'income'))
+    add_tx(db, user_id, account_id, 'expense', 900, LAST_MONTH, add_category(db, user_id, 'Rent', 'expense', 'fixed'))
+    food = add_category(db, user_id, 'Food', 'expense', 'optimizable')
+    add_tx(db, user_id, account_id, 'expense', 400, LAST_MONTH, food)
+    add_tx(db, user_id, account_id, 'income', 50, LAST_MONTH, food)  # a refund lowers its group
+    add_tx(db, user_id, account_id, 'expense', 150, LAST_MONTH, add_category(db, user_id, 'Bars', 'expense', 'discretionary'))
+    add_tx(db, user_id, account_id, 'expense', 600, LAST_MONTH, add_category(db, user_id, 'Car', 'expense', 'extraordinary'))
+    add_tx(db, user_id, account_id, 'expense', 100, LAST_MONTH, add_category(db, user_id, 'Misc', 'expense'))
+    add_tx(db, user_id, account_id, 'expense', 50, LAST_MONTH)  # uncategorized
+
+    _, split = last_month_split(db, user_id)
+    assert [(part['key'], part['total']) for part in split] == [
+        ('fixed', 900), ('optimizable', 350), ('discretionary', 150), ('extraordinary', 600),
+        ('unclassified', 150), ('saved', 850),
+    ]
+    assert [round(part['income_pct'], 2) for part in split] == [30, 11.67, 5, 20, 5, 28.33]
+    assert sum(part['bar_pct'] for part in split) == pytest.approx(100)
+    assert [category['name'] for category in split[4]['categories']] == ['Misc', 'Uncategorized']
+
+    page = client.get('/dashboard').get_data(as_text=True)
+    assert 'Where income goes' in page
+    assert '>Fixed\n' in page and '<td class="text-end">30%</td>' in page and '<td class="text-end">28%</td>' in page
+    assert 'Misc, Uncategorized' in page
+    page = client.get('/reports').get_data(as_text=True)
+    assert '<td class="text-end">11.7%</td>' in page and '<td class="text-end">28.3%</td>' in page
+
+
+def test_spending_more_than_income_fills_the_split_bar(client, db, user_id):
+    account_id = make_account(db, user_id)
+    add_tx(db, user_id, account_id, 'income', 1000, LAST_MONTH)
+    add_tx(db, user_id, account_id, 'expense', 1500, LAST_MONTH, add_category(db, user_id, 'Rent', 'expense', 'fixed'))
+
+    _, split = last_month_split(db, user_id)
+    fixed, saved = split[0], split[-1]
+    assert (fixed['bar_pct'], fixed['income_pct']) == (100, 150)
+    assert (saved['total'], saved['income_pct'], saved['bar_pct']) == (-500, -50, 0)
+    # Groups with nothing in them still show; spending in no group only when there is some.
+    assert [part['key'] for part in split] == ['fixed', 'optimizable', 'discretionary', 'extraordinary', 'saved']
+
+
+def test_savings_go_to_investments_by_asset_class_and_the_rest_stays_cash(client, db, user_id):
+    account_id = make_account(db, user_id)
+    add_tx(db, user_id, account_id, 'income', 3000, LAST_MONTH)
+    add_tx(db, user_id, account_id, 'expense', 1000, LAST_MONTH)
+    broker = make_investment_account(db, user_id)
+    world = make_holding(db, user_id, broker, 'ETF', 6, 100, 100, name='World ETF')
+    emerging = make_holding(db, user_id, broker, 'ETF', 1, 100, 100, name='EM ETF')
+    fund = make_holding(db, user_id, broker, 'Money Market Fund', 1, 400, 400, name='Fund')
+    us_fund = make_holding(db, user_id, broker, 'IF', 1, 100, 100, currency='USD', name='US Fund')
+    day = f'{LAST_MONTH}-20'
+    add_operation(db, user_id, broker, world, 'buy', 600, day)
+    add_operation(db, user_id, broker, emerging, 'buy', 200, day)
+    add_operation(db, user_id, broker, emerging, 'sell', 100, day)
+    add_operation(db, user_id, broker, fund, 'deposit', 500, day)
+    add_operation(db, user_id, broker, fund, 'withdrawal', 100, day)
+    add_operation(db, user_id, broker, us_fund, 'buy', 100, day, currency='USD')
+    add_operation(db, user_id, broker, world, 'dividend', 30, day)  # a return, not money put in
+    add_operation(db, user_id, broker, world, 'buy', 999, f'{CURRENT}-01')  # month in progress
+
+    page = client.get('/dashboard').get_data(as_text=True)  # also syncs the (test) exchange rates
+    assert 'Where savings go' in page
+    assert 'Money Market Fund <span class="badge text-bg-light">liquid</span>' in page
+    assert '&middot; 35%</span>' in page and 'World ETF, EM ETF' in page
+
+    destinations = ft.savings_destinations(db, user_id, 'EUR', [LAST_MONTH], 2000)
+    assert [(d['name'], d['total'], d['savings_pct'], d['liquid'], d['holdings']) for d in destinations] == [
+        ('Kept as cash', 810, 40.5, False, []),
+        ('ETF', 700, 35, False, ['World ETF', 'EM ETF']),
+        ('Money Market Fund', 400, 20, True, ['Fund']),
+        ('IF', 90, 4.5, False, ['US Fund']),  # 100 USD at the test rate of 0.9
+    ]
+
+
+def test_savings_have_no_shares_when_nothing_was_saved(client, db, user_id):
+    account_id = make_account(db, user_id)
+    add_tx(db, user_id, account_id, 'income', 1000, LAST_MONTH)
+    add_tx(db, user_id, account_id, 'expense', 1200, LAST_MONTH)
+    broker = make_investment_account(db, user_id)
+    etf = make_holding(db, user_id, broker, 'ETF', 3, 100, 100, name='World ETF')
+    add_operation(db, user_id, broker, etf, 'buy', 300, f'{LAST_MONTH}-20')
+
+    destinations = ft.savings_destinations(db, user_id, 'EUR', [LAST_MONTH], -200)
+    assert [(d['name'], d['total'], d['savings_pct']) for d in destinations] == [
+        ('ETF', 300, None), ('Kept as cash', -500, None),
+    ]
+    page = client.get('/dashboard').get_data(as_text=True)
+    assert 'Nothing was saved in this period' in page and 'Negative: money taken out' in page
+
+
+def test_liquidity_in_months_of_usual_and_essential_spending(client, db, user_id):
+    account_id = make_account(db, user_id)
+    add_tx(db, user_id, account_id, 'income', 2000, LAST_MONTH)
+    add_tx(db, user_id, account_id, 'expense', 600, LAST_MONTH, add_category(db, user_id, 'Rent', 'expense', 'fixed'))
+    add_tx(db, user_id, account_id, 'expense', 300, LAST_MONTH, add_category(db, user_id, 'Food', 'expense', 'optimizable'))
+    add_tx(db, user_id, account_id, 'expense', 100, LAST_MONTH, add_category(db, user_id, 'Bars', 'expense', 'discretionary'))
+    # A one-off doesn't make the money run out faster every month.
+    add_tx(db, user_id, account_id, 'expense', 1000, LAST_MONTH, add_category(db, user_id, 'Car', 'expense', 'extraordinary'))
+    add_tx(db, user_id, account_id, 'income', 6000, CURRENT)  # liquidity: 6,000
+
+    _, split = last_month_split(db, user_id)
+    usual, essential = ft.liquidity_in_months(6000, split)
+    assert (usual, round(essential, 2)) == (6, 6.67)
+    assert ft.liquidity_in_months(6000, ft.income_split(ft.cash_flow_summary([]), [])) == (None, None)
+
+    page = client.get('/dashboard').get_data(as_text=True)
+    assert '<strong>6.0 months</strong> <span class="text-muted">of usual spending</span>' in page
+    assert '<strong>6.7</strong> <span class="text-muted">of essentials</span>' in page

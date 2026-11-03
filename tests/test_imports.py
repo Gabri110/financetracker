@@ -6,6 +6,7 @@ import zipfile
 from datetime import datetime
 from decimal import Decimal
 
+import openpyxl
 import pytest
 
 import app as ft
@@ -362,6 +363,32 @@ def test_category_and_rule_csv_saved_by_excel_import(client, db, user_id):
                       (user_id,)).fetchone()[0] == 1
 
 
+def test_backups_keep_spending_groups(client, app, db, user_id, monkeypatch):
+    def group(uid, name='Shopping'):
+        return db.execute('SELECT expense_group FROM categories WHERE user_id = ? AND name = ?', (uid, name)).fetchone()[0]
+
+    db.execute("UPDATE categories SET expense_group = 'extraordinary' WHERE user_id = ? AND name = 'Shopping'", (user_id,))
+    db.commit()
+    payload = client.get('/export/full.zip').data
+    categories = read_zip_tables(payload)['categories.csv']
+    assert categories.startswith('NAME,CATEGORY_TYPE,ICON,COLOR,EXPENSE_GROUP') and ',extraordinary' in categories
+
+    other = register_second_user(app, monkeypatch)
+    other_id = db.execute("SELECT id FROM users WHERE username = 'b'").fetchone()['id']
+    assert group(other_id) == 'discretionary'  # its default
+    restore(other, payload)
+    assert group(other_id) == 'extraordinary'
+
+    xlsx = openpyxl.load_workbook(io.BytesIO(client.get('/export/full.xlsx').data))
+    assert [cell.value for cell in xlsx['Categories'][1]] == ft.CATEGORY_EXPORT_HEADERS
+
+    # A categories file from before spending groups leaves the ones set here alone.
+    old = 'NAME,CATEGORY_TYPE,ICON,COLOR\nShopping,expense,,#20c997\n'
+    client.post('/import/categories', data={'categories_file': (io.BytesIO(old.encode('utf-8')), 'c.csv')},
+                content_type='multipart/form-data')
+    assert group(user_id) == 'extraordinary'
+
+
 def test_a_restore_with_a_shifted_row_is_refused_and_writes_nothing(client, app, db, user_id, monkeypatch):
     seed_backup_data(client, db, user_id)
     original = zipfile.ZipFile(io.BytesIO(client.get('/export/full.zip').data))
@@ -675,3 +702,31 @@ def test_a_reimport_does_not_pair_again_what_you_split(app, db, user_id):
     db.commit()
     ft.upsert_bank_transactions(db, user_id, [out_leg, in_leg])
     assert legs(db)['tr_in'] == ('income', 500.0, False)
+
+
+def test_rule_for_income_does_not_claim_a_parser_marked_transfer_leg(app, db, user_id):
+    internal = db.execute(
+        "INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Transferencia interna', 'transfer')",
+        (user_id,),
+    ).lastrowid
+    db.execute("INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Promociones', 'income')", (user_id,))
+    db.commit()
+    add_rule(db, user_id, 'Saveback', 'Promociones')
+    account_id = make_account(db, user_id)
+    ft.upsert_bank_transactions(db, user_id, [
+        bank_row(account_id, '-4.32', description='Fund - Saveback', transaction_type='transfer', id_transaction='tr_1'),
+        bank_row(account_id, '5.33', description='Fund - Saveback', transaction_type='income', id_transaction='tr_2'),
+    ])
+    rows = {r['id_transaction']: r['category_id'] for r in db.execute('SELECT id_transaction, category_id FROM transactions')}
+    assert rows['tr_1'] == internal
+    assert rows['tr_2'] == category_id(db, user_id, 'Promociones')
+
+
+def test_zero_amount_rows_are_never_auto_categorized(app, db, user_id):
+    add_rule(db, user_id, 'coffee', 'Groceries')
+    rules = ft.load_category_rules(db, user_id)
+    groceries = category_id(db, user_id, 'Groceries')
+    assert ft.auto_categorize_transaction(user_id, 'coffee', '', rules, amount=Decimal('2.00')) == groceries
+    assert ft.auto_categorize_transaction(user_id, 'coffee', '', rules, amount=Decimal('0.00')) is None
+    categories = db.execute('SELECT * FROM categories WHERE user_id = ?', (user_id,)).fetchall()
+    assert ft.match_import_category(user_id, rules, categories, 'coffee', '', 'Groceries', amount=Decimal('0')) == (None, False)
