@@ -1043,6 +1043,79 @@ def test_auto_sync_needs_a_connected_source(client):
     assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
 
 
+def edenred_file(name, amount, day, payload=None):
+    """An Edenred restaurant export dropped in its folder, newer than anything before it."""
+    path = os.path.join(ft.BANK_IMPORT_SOURCES['edenred_restaurant']['folder'], name)
+    if payload is None:
+        write_xlsx(path, [['Movimientos'], ['Fecha', 'Detalle', 'Importe'],
+                          [datetime(2026, 1, day, 13, 0), 'Bar Pepe - Madrid', amount]])
+    else:
+        with open(path, 'wb') as handle:
+            handle.write(payload)
+    later = datetime.now().timestamp() + 2
+    os.utime(path, (later, later))
+
+
+def auto_sync_texts(client):
+    return [message['text'] for message in client.post('/sync/auto').get_json()['messages']]
+
+
+def edenred_set_up(db, user_id):
+    account_id = make_account(db, user_id, 'Edenred')
+    save_setting(db, user_id, 'bank_import.edenred_restaurant', {'account_id': account_id})
+    return account_id
+
+
+def test_new_files_in_an_import_folder_are_imported_on_opening_the_app(client, db, user_id):
+    account_id = edenred_set_up(db, user_id)
+    edenred_file('Edenred_Movimientos_Cuenta_Restaurante_20260101.xlsx', 12.5, 3)
+
+    assert 'id="auto-sync"' in client.get('/dashboard').get_data(as_text=True)
+    assert any('Edenred Restaurante: imported 1 new' in text for text in auto_sync_texts(client))
+    assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
+
+    # The next export is imported as soon as it's there, without waiting for the interval.
+    edenred_file('Edenred_Movimientos_Cuenta_Restaurante_20310201.xlsx', 7, 4)
+    assert 'id="auto-sync"' in client.get('/dashboard').get_data(as_text=True)
+    assert any('Edenred Restaurante: imported 1 new' in text for text in auto_sync_texts(client))
+    assert db.execute('SELECT COUNT(*) FROM transactions WHERE account_id = ?', (account_id,)).fetchone()[0] == 2
+
+
+def test_new_files_dont_bring_the_bank_syncs_forward(client, db, user_id, unattended_runs):
+    last_run = datetime.now().isoformat(timespec='seconds')
+    save_setting(db, user_id, 'sync.auto', {'last_run': last_run})
+    edenred_set_up(db, user_id)
+    edenred_file('Edenred_Movimientos_Cuenta_Restaurante_20260101.xlsx', 12.5, 3)
+
+    assert any('Edenred Restaurante' in text for text in auto_sync_texts(client))
+    # Banks answer few unattended requests a day: they still wait for the interval.
+    assert unattended_runs == []
+    assert setting(db, user_id, 'sync.auto')['last_run'] == last_run
+
+
+def test_a_broken_new_file_is_reported_once(client, db, user_id):
+    edenred_set_up(db, user_id)
+    edenred_file('Edenred_Movimientos_Cuenta_Restaurante_20260101.xlsx', None, 3, payload=b'broken')
+
+    assert any('Could not read' in text for text in auto_sync_texts(client))
+    assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
+
+
+def test_files_of_a_source_never_imported_wait_for_bank_import(client, db, user_id):
+    # Mapping the account is done once by hand on Bank Import.
+    edenred_file('Edenred_Movimientos_Cuenta_Restaurante_20260101.xlsx', 12.5, 3)
+    assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
+
+
+def test_new_mintos_statements_are_pending_once_imported(client, db, user_id):
+    save_setting(db, user_id, 'mintos_import', {'account_id': 1, 'holding_id': 1})
+    path = os.path.join(ft.MINTOS_FOLDER, 'mintos_statement.xlsx')
+    write_xlsx(path, [['Date']])
+    assert ('mintos', 'Mintos', 'mintos_statement.xlsx') in ft.folder_imports_pending(db, user_id)
+    save_setting(db, user_id, 'files_imported_at.mintos', (datetime.now() + timedelta(seconds=5)).isoformat())
+    assert ft.folder_imports_pending(db, user_id) == []
+
+
 def revolut_usd_fund_csv(with_external_pocket=False):
     """An older USD fund pocket typed SAVINGS: 1000 in, 300 out. Its balance column
     just repeats a deposit and reads 0 after a withdrawal."""

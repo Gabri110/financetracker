@@ -163,7 +163,10 @@ folders) on the `/data` volume.
 - Automatic sync: when `auto_sync_due` (on by default, never in debug mode, at most every
   `AUTO_SYNC_INTERVAL`), `base.html` shows a banner whose script POSTs `/sync/auto`, which runs
   `unattended_sync_steps` (Trade Republic + Enable Banking banks; Revolut needs a pasted cURL),
-  skipping a source synced in that interval, and answers the messages as JSON.
+  skipping a source synced in that interval, and answers the messages as JSON. File importers
+  imported once (Edenred, Mintos: `folder_import_sources`) are imported again whenever their folder
+  has a file changed since `files_imported_at.<source>` (`folder_imports_pending`), without waiting
+  for the interval and without bringing the bank syncs forward.
 
 ## Data & secrets
 

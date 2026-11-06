@@ -7054,6 +7054,7 @@ def run_bank_import(db, user_id, source, settings):
         )
 
     set_user_setting(db, user_id, f'bank_import.{source}', settings)
+    record_files_imported(db, user_id, source)
     db.commit()
     return {
         'imported': imported,
@@ -7255,6 +7256,7 @@ def run_mintos_import(db, user_id, settings):
         'holding_id': holding['id'],
         'create_holding': bool(settings.get('create_holding')),
     })
+    record_files_imported(db, user_id, 'mintos')
     db.commit()
     return (
         f"Mintos: added {result['deposits_created']} deposit(s) and {result['withdrawals_created']} withdrawal(s); "
@@ -7860,11 +7862,85 @@ def sync_all():
     return redirect(url_for('sync_page'))
 
 
+def file_modified_at(path):
+    """A file's modification time as a datetime, or None if it's gone."""
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(path))
+    except OSError:
+        return None
+
+
+def record_files_imported(db, user_id, source, at=None):
+    """Note that a source's files were imported `at` (default now): files changed
+    after it are imported on opening the app (folder_imports_pending). Never moves
+    back, so a future-dated file isn't imported again and again."""
+    at = at or datetime.now()
+    last = get_user_setting(db, user_id, f'files_imported_at.{source}', None)
+    if not last or datetime.fromisoformat(last) < at:
+        set_user_setting(db, user_id, f'files_imported_at.{source}', at.isoformat())
+
+
+def folder_import_sources(db, user_id):
+    """{source: (label, folder, file names)} of the file importers imported once: the
+    bank sources read from statement files dropped in data/raw/<source>/ (not
+    archived, not a connector's), and Mintos."""
+    sources = {
+        source: (config['label'], config['folder'], list_bank_import_files(source))
+        for source, config in BANK_IMPORT_SOURCES.items()
+        if not config.get('archived') and not config.get('open_banking')
+        and source not in ('revolut', 'trade_republic')
+        and get_user_setting(db, user_id, f'bank_import.{source}', None)
+    }
+    if get_user_setting(db, user_id, 'mintos_import', None):
+        sources['mintos'] = ('Mintos', MINTOS_FOLDER, list_mintos_files())
+    return sources
+
+
+def newest_folder_file(folder, names):
+    """(modified at, name) of the most recently changed file, or None."""
+    changed = [(file_modified_at(os.path.join(folder, name)), name) for name in names]
+    return max((entry for entry in changed if entry[0]), default=None)
+
+
+def folder_imports_pending(db, user_id):
+    """[(source, label, newest file)] of the folder_import_sources with a file added
+    or changed since their last import."""
+    pending = []
+    for source, (label, folder, names) in folder_import_sources(db, user_id).items():
+        newest = newest_folder_file(folder, names)
+        last = get_user_setting(db, user_id, f'files_imported_at.{source}', None)
+        if newest and (not last or newest[0] > datetime.fromisoformat(last)):
+            pending.append((source, label, newest[1]))
+    return pending
+
+
+def sync_import_folder(db, user_id, source, filename):
+    """Import a file source's folder, with the saved settings, after a file came in.
+    The attempt is recorded first, as of now or the newest file's time if that is
+    later (a future-dated file): a file that fails is reported once, not retried on
+    every page until the next file arrives."""
+    _, folder, names = folder_import_sources(db, user_id)[source]
+    newest = newest_folder_file(folder, names)
+    record_files_imported(db, user_id, source, max(datetime.now(), newest[0]) if newest else None)
+    db.commit()
+    if source == 'mintos':
+        try:
+            return [(run_mintos_import(db, user_id, get_user_setting(db, user_id, 'mintos_import', None)), 'success')]
+        except ValueError as exc:
+            db.rollback()
+            return [(f'Mintos: {exc}', 'danger')]
+    return import_synced_source(db, user_id, source, filename)
+
+
 def unattended_sync_steps(db, user_id):
-    """[(source, label, step)] for the connectors that sync without anything pasted:
-    Trade Republic once imported, and every bank with an Enable Banking consent.
-    (Revolut needs a fresh cURL each time.)"""
+    """[(source, label, step)] for what syncs without anything pasted: Trade Republic
+    once imported, every bank with an Enable Banking consent, and the file importers
+    with new files in their folder (folder_imports_pending). (Revolut needs a fresh
+    cURL each time.)"""
     steps = []
+    for source, label, filename in folder_imports_pending(db, user_id):
+        steps.append((source, label, lambda source=source, filename=filename:
+                      sync_import_folder(db, user_id, source, filename)))
     if get_user_setting(db, user_id, 'bank_import.trade_republic', None):
         steps.append(('trade_republic', 'Trade Republic', lambda: sync_trade_republic(db, user_id)))
     for source, config in BANK_IMPORT_SOURCES.items():
@@ -7879,16 +7955,24 @@ def unattended_sync_steps(db, user_id):
 AUTO_SYNC_INTERVAL = timedelta(hours=6)
 
 
+def auto_sync_interval_over(settings):
+    """Whether AUTO_SYNC_INTERVAL has passed since the last automatic sync."""
+    last = settings.get('last_run')
+    return not last or datetime.now() - datetime.fromisoformat(last) >= AUTO_SYNC_INTERVAL
+
+
 def auto_sync_due(db, user_id):
-    """Whether opening a page should start an automatic sync. Never in debug mode:
-    the debugger can show a failing sync's frames, bank tokens included."""
+    """Whether opening a page should start an automatic sync: the interval is over,
+    or a file importer has new files (read from disk, so they needn't wait). Never
+    in debug mode: the debugger can show a failing sync's frames, bank tokens included."""
     if app.debug:
         return False
     settings = get_user_setting(db, user_id, 'sync.auto', None) or {}
-    if not settings.get('enabled', True) or not unattended_sync_steps(db, user_id):
+    if not settings.get('enabled', True):
         return False
-    last = settings.get('last_run')
-    return not last or datetime.now() - datetime.fromisoformat(last) >= AUTO_SYNC_INTERVAL
+    if folder_imports_pending(db, user_id):
+        return True
+    return bool(unattended_sync_steps(db, user_id)) and auto_sync_interval_over(settings)
 
 
 def current_user_auto_sync_due():
@@ -7903,21 +7987,26 @@ app.jinja_env.globals['auto_sync_due'] = current_user_auto_sync_due
 @app.route('/sync/auto', methods=['POST'])
 @login_required
 def sync_auto():
-    """Started by the page script when auto_sync_due: syncs the unattended sources
-    not synced in the last AUTO_SYNC_INTERVAL and answers their messages as JSON."""
+    """Started by the page script when auto_sync_due: imports the file importers' new
+    files and, once the interval is over, syncs the connectors not synced in the last
+    AUTO_SYNC_INTERVAL. Answers their messages as JSON."""
     db = get_db()
     user_id = current_user.id
     if not auto_sync_due(db, user_id):
         return jsonify({'messages': []})
     settings = get_user_setting(db, user_id, 'sync.auto', None) or {}
-    # Claimed before the slow part, so a second tab doesn't start another run.
-    set_user_setting(db, user_id, 'sync.auto', {**settings, 'last_run': datetime.now().isoformat(timespec='seconds')})
-    db.commit()
+    interval_over = auto_sync_interval_over(settings)
+    if interval_over:
+        # Claimed before the slow part, so a second tab doesn't start another run.
+        set_user_setting(db, user_id, 'sync.auto', {**settings, 'last_run': datetime.now().isoformat(timespec='seconds')})
+        db.commit()
+    new_files = {source for source, _, _ in folder_imports_pending(db, user_id)}
     messages = []
     for source, label, step in unattended_sync_steps(db, user_id):
-        last = (get_user_setting(db, user_id, f'sync.{source}', None) or {}).get('ran_at')
-        if last and datetime.now() - datetime.fromisoformat(last) < AUTO_SYNC_INTERVAL:
-            continue
+        if source not in new_files:
+            last = (get_user_setting(db, user_id, f'sync.{source}', None) or {}).get('ran_at')
+            if not interval_over or (last and datetime.now() - datetime.fromisoformat(last) < AUTO_SYNC_INTERVAL):
+                continue
         messages += run_sync_step(label, step)
     return jsonify({'messages': [{'text': text, 'category': category} for text, category in messages]})
 
