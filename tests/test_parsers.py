@@ -227,6 +227,55 @@ def test_parse_edenred_format_b(tmp_path):
     ]
 
 
+def test_edenred_format_b_columns_are_found_by_name(tmp_path):
+    # Later exports gained card, user and merchant columns, and an operation date.
+    path = write_xlsx(tmp_path / 'Edenred Movimientos Cuenta Movilidad 20310106.xlsx', [
+        ['Num. Tarjeta', 'Usuario', 'Afiliado', 'Tipo de Operación', 'Fecha Operación', 'Monto', 'Fecha Ejecución'],
+        [123, 'Someone', 'Metro', 'Transacción', datetime(2026, 10, 14), -31.5, datetime(2026, 10, 15)],
+        [123, 'Someone', '', 'Crédito', datetime(2026, 10, 22), 41.17, datetime(2026, 10, 22)],
+    ])
+    rows = ft.parse_edenred_xlsx(path, 'movilidad')['rows']
+    # Mobility rows keep the execution date of the earlier exports, so their ids don't change.
+    assert [(row['date'], row['transaction_type'], row['amount']) for row in rows] == [
+        ('2026-10-15', 'expense', Decimal('-31.50')),
+        ('2026-10-22', 'income', Decimal('41.17')),
+    ]
+    restaurant = write_xlsx(tmp_path / 'Edenred Movimientos Cuenta Restaurante 20310106.xlsx', [
+        ['Num. Tarjeta', 'Usuario', 'Afiliado', 'Tipo de Operación', 'Fecha Operación', 'Monto', 'Fecha Ejecución'],
+        [456, 'Someone', 'Bar', 'Transacción', datetime(2026, 10, 14), -9.5, datetime(2026, 10, 15)],
+    ])
+    assert [row['date'] for row in ft.parse_edenred_xlsx(restaurant, 'restaurant')['rows']] == ['2026-10-14']
+
+
+def test_edenred_unknown_format_b_columns_are_an_error(tmp_path):
+    path = write_xlsx(tmp_path / 'Edenred Movimientos Cuenta Movilidad 20310106.xlsx', [
+        ['Num. Tarjeta', 'Importe', 'Cuándo'],
+        [123, -5, datetime(2026, 10, 14)],
+    ])
+    with pytest.raises(ValueError, match='unknown Edenred export columns'):
+        ft.parse_edenred_xlsx(path, 'movilidad')
+
+
+def test_edenred_format_b_fills_in_before_and_after_format_a(tmp_path):
+    write_xlsx(tmp_path / 'Edenred Movimientos Cuenta Movilidad 20260612.xlsx', [
+        ['Movimientos'],
+        ['Fecha', 'Detalle', 'Importe'],
+        [datetime(2026, 3, 13, 9, 0), 'CITY TRANSIT - Town', 2],
+        [datetime(2026, 6, 6, 9, 0), 'CITY TRANSIT - Town', 3],
+    ])
+    path = write_xlsx(tmp_path / 'Edenred Movimientos Cuenta Movilidad 20310106.xlsx', [
+        ['Tipo de Operación', 'Monto', 'Fecha Ejecución'],
+        ['Crédito', 100, datetime(2025, 12, 24)],
+        ['Transacción', -2, datetime(2026, 3, 13)],
+        ['Transacción', -3, datetime(2026, 6, 6)],
+        ['Transacción', -31.5, datetime(2026, 10, 15)],
+    ])
+    result = ft.parse_edenred_xlsx(path, 'movilidad')
+    # Only the dates the Movimientos export covers come from it; the rest from here.
+    assert [row['date'] for row in result['rows']] == ['2025-12-24', '2026-10-15']
+    assert result['skipped'] == {'COVERED_BY_FORMAT_A': 2}
+
+
 # --- Iberia Cards ---------------------------------------------------------------
 
 def test_parse_iberia_cards_xlsx(tmp_path):

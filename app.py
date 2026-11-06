@@ -5332,13 +5332,13 @@ def load_xlsx_worksheet(path):
     return workbook[workbook.sheetnames[0]]
 
 
-def _edenred_format_a_min_date(folder, product_token):
-    """Earliest date covered by any Format-A ('Movimientos') file for this product.
-    Format-B rows from on/after this date are skipped (Format A covers them with
-    merchant text); older Format-B rows backfill history A doesn't reach."""
-    min_date = None
+def _edenred_format_a_ranges(folder, product_token):
+    """(first date, last date) of each Format-A ('Movimientos') file for this product.
+    Format-B rows within one are skipped (Format A has them, with merchant text);
+    the others fill in what A doesn't reach, before and after it."""
+    ranges = []
     if not os.path.isdir(folder):
-        return None
+        return ranges
     for name in sorted(os.listdir(folder)):
         if not name.lower().endswith('.xlsx'):
             continue
@@ -5352,10 +5352,10 @@ def _edenred_format_a_min_date(folder, product_token):
         rows = list(worksheet.iter_rows(values_only=True))
         if _edenred_is_format_b(rows):
             continue  # Format-B file, not Format A
-        for date in _edenred_format_a_dates(rows):
-            if min_date is None or date < min_date:
-                min_date = date
-    return min_date
+        dates = list(_edenred_format_a_dates(rows))
+        if dates:
+            ranges.append((min(dates), max(dates)))
+    return ranges
 
 
 def _edenred_format_a_dates(rows):
@@ -5465,25 +5465,45 @@ def _parse_edenred_format_a(rows, product_token):
     return {'rows': out, 'investment_rows': [], 'skipped': dict(skipped)}
 
 
-def _parse_edenred_format_b(path, rows, product_token):
-    """Format B ('Sheet1'): signed amounts, no merchant text. Used to backfill the
-    older history Format A doesn't reach; rows already covered by a Format-A file
-    (date >= that file's earliest date) are skipped so the richer A row wins."""
-    # Column layout depends on the product (the file was routed by filename).
-    # Mobility B: type(0) | monto(1) | fecha(2).  Restaurant B has the amount and
-    # date shifted right (num/usuario prefix columns).
-    if product_token == 'restaurant':
-        type_idx, date_idx, amount_idx = 2, 3, 4
-    else:
-        type_idx, date_idx, amount_idx = 0, 2, 1
+# Format B's date column, by product: the first one the export has. Each product
+# keeps the one its earlier exports had (mobility: execution date; restaurant:
+# operation date), since a row's id is built from it.
+EDENRED_FORMAT_B_DATE_COLUMNS = {
+    'movilidad': ('fecha ejecucion', 'fecha operacion', 'fecha'),
+    'restaurant': ('fecha operacion', 'fecha ejecucion', 'fecha'),
+}
 
-    cutoff = _edenred_format_a_min_date(os.path.dirname(path), product_token)
+
+def _edenred_format_b_columns(header, product_token):
+    """(type, date, amount) column indexes of a Format-B header, found by name: the
+    export has gained columns over time ('Num. Tarjeta', 'Usuario', 'Afiliado',
+    'Fecha Operación' next to 'Fecha Ejecución'). ValueError for a layout without them."""
+    names = []
+    for cell in header:
+        text = unicodedata.normalize('NFKD', str(cell or ''))
+        names.append(''.join(ch for ch in text if not unicodedata.combining(ch)).strip().lower())
+
+    def column(*candidates):
+        return next((names.index(name) for name in candidates if name in names), None)
+
+    indexes = (column('tipo de operacion'), column(*EDENRED_FORMAT_B_DATE_COLUMNS[product_token]), column('monto'))
+    if None in indexes:
+        raise ValueError(f"unknown Edenred export columns: {', '.join(str(cell) for cell in header if cell)}")
+    return indexes
+
+
+def _parse_edenred_format_b(path, rows, product_token):
+    """Format B ('Sheet1'): signed amounts, no merchant text, a longer history. Rows
+    within the dates of a Format-A file are skipped so the richer A row wins; the
+    rest fill in before and after it."""
+    type_idx, date_idx, amount_idx = _edenred_format_b_columns(rows[0], product_token)
+    covered = _edenred_format_a_ranges(os.path.dirname(path), product_token)
 
     out = []
     skipped = defaultdict(int)
     occurrences = defaultdict(int)
     for raw_row in rows[1:]:
-        cells = list(raw_row) + [None] * 5
+        cells = list(raw_row) + [None] * len(rows[0])
         raw_date, monto = cells[date_idx], cells[amount_idx]
         if raw_date is None or monto is None:
             continue
@@ -5492,7 +5512,7 @@ def _parse_edenred_format_b(path, rows, product_token):
         if not date:
             skipped['NO_DATE'] += 1
             continue
-        if cutoff and date >= cutoff:
+        if any(first <= date <= last for first, last in covered):
             skipped['COVERED_BY_FORMAT_A'] += 1
             continue
         try:
