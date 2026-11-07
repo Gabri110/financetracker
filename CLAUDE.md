@@ -88,6 +88,10 @@ folders) on the `/data` volume.
   the extraordinary, over fixed + optimizable alone ("essentials"), and over their monthly income.
 
 ### Imports
+- The Import page (`/import`, `render_import_page`) holds every manual importer, a tab each:
+  Statements (a card per `BANK_IMPORT_SOURCES` source, then Mintos; their previews post to
+  `/import/bank/*` and `/import/mintos/*`), CSV file (`import_csv`) and Backup (exports, restore,
+  categories/rules CSV). Send users back with `url_for('import_page', tab=...)`.
 - Bank parsers (`parse_revolut_csv`, `parse_trade_republic_csv`, `parse_b100_csv`,
   `parse_edenred_xlsx`, `parse_iberia_cards_xlsx`, `parse_mintos_xlsx`) read files from
   `DATA_DIR/raw/<bank>/`.

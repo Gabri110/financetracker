@@ -9,7 +9,7 @@ from tests.helpers import make_account, make_investment_account
 PAGES = [
     '/dashboard', '/accounts', '/accounts/add', '/transactions', '/transactions/add',
     '/categories', '/categories/add', '/rules', '/rules/add', '/budgets', '/budgets/add',
-    '/reports', '/options', '/investments', '/import', '/import/bank', '/import/mintos', '/sync',
+    '/reports', '/options', '/investments', '/import', '/sync',
     '/clear',
 ]
 

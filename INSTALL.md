@@ -49,7 +49,7 @@ All optional; a `.env` file in the project root is loaded automatically.
 ## Sync connectors (`/sync`)
 
 The Sync page fetches data per source, writes it to `DATA_DIR/raw/<source>/` and imports it with
-the settings saved by your last manual import on **Bank Import** (do one manual import per
+the settings saved by your last manual import on **Import** (do one manual import per
 source first, to map its accounts). Back up `finance.db` before the first sync.
 
 - **Revolut** — no setup. Each time: log in at app.revolut.com, DevTools → Network, "See all"

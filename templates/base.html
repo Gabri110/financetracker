@@ -315,39 +315,29 @@
                             </a>
                         </li>
                         <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint in ['budgets', 'add_budget', 'edit_budget'] %}active{% endif %}" href="{{ url_for('budgets') }}">
-                                <i class="bi bi-piggy-bank"></i> Budgets
+                            <a class="nav-link {% if request.endpoint in ['transactions', 'add_transaction', 'edit_transaction'] %}active{% endif %}" href="{{ url_for('transactions') }}">
+                                <i class="bi bi-receipt"></i> Transactions
                             </a>
                         </li>
-                        <li class="sidebar-heading">Data</li>
                         <li class="nav-item">
                             <a class="nav-link {% if request.endpoint in ['accounts', 'add_account', 'edit_account'] %}active{% endif %}" href="{{ url_for('accounts') }}">
                                 <i class="bi bi-bank"></i> Accounts
                             </a>
                         </li>
                         <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint in ['transactions', 'add_transaction', 'edit_transaction'] %}active{% endif %}" href="{{ url_for('transactions') }}">
-                                <i class="bi bi-receipt"></i> Transactions
+                            <a class="nav-link {% if request.endpoint in ['budgets', 'add_budget', 'edit_budget'] %}active{% endif %}" href="{{ url_for('budgets') }}">
+                                <i class="bi bi-piggy-bank"></i> Budgets
                             </a>
                         </li>
+                        <li class="sidebar-heading">Data</li>
                         <li class="nav-item">
                             <a class="nav-link {% if request.endpoint == 'sync_page' %}active{% endif %}" href="{{ url_for('sync_page') }}">
                                 <i class="bi bi-arrow-repeat"></i> Sync
                             </a>
                         </li>
                         <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint == 'import_csv' %}active{% endif %}" href="{{ url_for('import_csv') }}">
-                                <i class="bi bi-cloud-upload"></i> Import
-                            </a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint == 'bank_import' %}active{% endif %}" href="{{ url_for('bank_import') }}">
-                                <i class="bi bi-bank2"></i> Bank Import
-                            </a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint == 'mintos_import' %}active{% endif %}" href="{{ url_for('mintos_import') }}">
-                                <i class="bi bi-graph-up-arrow"></i> Mintos Import
+                            <a class="nav-link {% if request.endpoint == 'clear_transactions' %}active{% endif %}" href="{{ url_for('clear_transactions') }}">
+                                <i class="bi bi-check2-square"></i> Clear
                             </a>
                         </li>
                         <li class="nav-item">
@@ -356,8 +346,8 @@
                             </a>
                         </li>
                         <li class="nav-item">
-                            <a class="nav-link {% if request.endpoint == 'clear_transactions' %}active{% endif %}" href="{{ url_for('clear_transactions') }}">
-                                <i class="bi bi-check2-square"></i> Clear
+                            <a class="nav-link {% if request.endpoint in ['import_page', 'import_csv', 'bank_import_preview', 'mintos_import_preview'] %}active{% endif %}" href="{{ url_for('import_page') }}">
+                                <i class="bi bi-cloud-upload"></i> Import
                             </a>
                         </li>
                         <li class="sidebar-heading">Setup</li>

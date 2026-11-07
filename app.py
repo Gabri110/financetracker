@@ -6934,20 +6934,48 @@ def build_bank_import_context(db, user_id):
     return accounts, investment_accounts, sources
 
 
-@app.route('/import/bank')
-@login_required
-def bank_import():
+IMPORT_TABS = ('statements', 'csv', 'backup')
+
+
+def render_import_page(tab=None, bank_preview=None, mintos_preview=None):
+    """The Import page, a tab per kind of file: the statements of the bank sources
+    and Mintos (whose confirmed settings the Sync page imports with), a CSV file of
+    one account, and backups. bank_preview is the (source, settings, plan) and
+    mintos_preview the (settings, plan) of an import waiting for confirmation."""
     db = get_db()
-    accounts, investment_accounts, sources = build_bank_import_context(db, current_user.id)
+    user_id = current_user.id
+    accounts, investment_accounts, sources = build_bank_import_context(db, user_id)
+    mintos = build_mintos_import_context(db, user_id)
+    preview = preview_source = preview_settings_json = None
+    if bank_preview:
+        preview_source, settings, preview = bank_preview
+        # Show the submitted (not yet saved) settings for the previewed source.
+        sources[preview_source]['settings'] = settings
+        preview_settings_json = json.dumps(settings)
+    if mintos_preview:
+        mintos['settings'], mintos['preview'] = mintos_preview
+        mintos['preview_settings_json'] = json.dumps(mintos['settings'])
     return render_template(
-        'import_bank.html',
+        'import.html',
+        tab=tab if tab in IMPORT_TABS else 'statements',
         accounts=accounts,
         investment_accounts=investment_accounts,
         sources=sources,
-        preview=None,
-        preview_source=None,
-        preview_settings_json=None,
+        preview=preview,
+        preview_source=preview_source,
+        preview_settings_json=preview_settings_json,
+        mintos=mintos,
+        categories=db.execute(
+            'SELECT * FROM categories WHERE user_id = ? ORDER BY category_type, name', (user_id,)
+        ).fetchall(),
+        last_account_id=get_user_setting(db, user_id, 'csv_import_account_id'),
     )
+
+
+@app.route('/import')
+@login_required
+def import_page():
+    return render_import_page(request.args.get('tab'))
 
 
 @app.route('/import/bank/preview', methods=['POST'])
@@ -6957,7 +6985,7 @@ def bank_import_preview():
     source = request.form.get('source', '')
     if source not in BANK_IMPORT_SOURCES:
         flash('Unknown bank import source.', 'danger')
-        return redirect(url_for('bank_import'))
+        return redirect(url_for('import_page'))
 
     config = BANK_IMPORT_SOURCES[source]
     upload = request.files.get('new_file')
@@ -6965,39 +6993,28 @@ def bank_import_preview():
         filename = secure_filename(upload.filename)
         if not filename.lower().endswith(config['extensions']):
             flash(f"Only {' / '.join(config['extensions'])} files can be added here.", 'danger')
-            return redirect(url_for('bank_import'))
+            return redirect(url_for('import_page'))
         try:
             filename = store_checked_upload(
                 upload, config['folder'], filename, bank_folder_file_check(config['folder']))
         except ValueError as exc:
             flash(str(exc), 'danger')
-            return redirect(url_for('bank_import'))
+            return redirect(url_for('import_page'))
         flash(f"Added {filename} to the {config['label']} folder.", 'info')
 
     settings = parse_bank_import_settings_from_form(source)
     error = validate_bank_import_settings(db, current_user.id, source, settings)
     if error:
         flash(error, 'danger')
-        return redirect(url_for('bank_import'))
+        return redirect(url_for('import_page'))
 
     try:
         plan = build_bank_import_plan(db, current_user.id, source, settings)
     except ValueError as exc:
         flash(str(exc), 'danger')
-        return redirect(url_for('bank_import'))
+        return redirect(url_for('import_page'))
 
-    accounts, investment_accounts, sources = build_bank_import_context(db, current_user.id)
-    # Show the submitted (not yet saved) settings for the previewed source.
-    sources[source]['settings'] = settings
-    return render_template(
-        'import_bank.html',
-        accounts=accounts,
-        investment_accounts=investment_accounts,
-        sources=sources,
-        preview=plan,
-        preview_source=source,
-        preview_settings_json=json.dumps(settings),
-    )
+    return render_import_page(bank_preview=(source, settings, plan))
 
 
 @app.route('/import/bank/confirm', methods=['POST'])
@@ -7007,7 +7024,7 @@ def bank_import_confirm():
     source = request.form.get('source', '')
     if source not in BANK_IMPORT_SOURCES:
         flash('Unknown bank import source.', 'danger')
-        return redirect(url_for('bank_import'))
+        return redirect(url_for('import_page'))
 
     try:
         settings = json.loads(request.form.get('settings_json') or '{}')
@@ -7015,12 +7032,12 @@ def bank_import_confirm():
             raise ValueError
     except ValueError:
         flash('Invalid import settings.', 'danger')
-        return redirect(url_for('bank_import'))
+        return redirect(url_for('import_page'))
 
     error = validate_bank_import_settings(db, current_user.id, source, settings)
     if error:
         flash(error, 'danger')
-        return redirect(url_for('bank_import'))
+        return redirect(url_for('import_page'))
 
     try:
         # Re-build from the files on disk: cookie sessions cannot carry the rows
@@ -7028,7 +7045,7 @@ def bank_import_confirm():
         result = run_bank_import(db, current_user.id, source, settings)
     except ValueError as exc:
         flash(str(exc), 'danger')
-        return redirect(url_for('bank_import'))
+        return redirect(url_for('import_page'))
 
     flash_bank_import_result(source, result)
     return redirect(url_for('transactions'))
@@ -7129,8 +7146,8 @@ def flash_bank_import_result(source, result):
 
 
 def build_mintos_import_context(db, user_id):
-    investment_accounts = get_investment_accounts(db, user_id)
-    mintos_holdings = db.execute(
+    """The Mintos card of the Import page (its investment accounts are the page's)."""
+    holdings = db.execute(
         '''SELECT h.id, h.account_id, h.asset_name, a.name AS account_name
            FROM investment_holdings h
            JOIN accounts a ON a.id = h.account_id
@@ -7138,8 +7155,13 @@ def build_mintos_import_context(db, user_id):
            ORDER BY a.name, h.asset_name''',
         (user_id,),
     ).fetchall()
-    settings = get_user_setting(db, user_id, 'mintos_import', {}) or {}
-    return investment_accounts, mintos_holdings, list_mintos_files(), settings
+    return {
+        'holdings': holdings,
+        'files': list_mintos_files(),
+        'settings': get_user_setting(db, user_id, 'mintos_import', {}) or {},
+        'preview': None,
+        'preview_settings_json': None,
+    }
 
 
 def parse_mintos_import_settings(db, user_id):
@@ -7163,22 +7185,6 @@ def parse_mintos_import_settings(db, user_id):
     return {'account_id': account_id, 'holding_id': holding_id, 'create_holding': create_holding}, None
 
 
-@app.route('/import/mintos')
-@login_required
-def mintos_import():
-    db = get_db()
-    investment_accounts, mintos_holdings, files, settings = build_mintos_import_context(db, current_user.id)
-    return render_template(
-        'import_mintos.html',
-        investment_accounts=investment_accounts,
-        mintos_holdings=mintos_holdings,
-        files=files,
-        settings=settings,
-        preview=None,
-        preview_settings_json=None,
-    )
-
-
 @app.route('/import/mintos/preview', methods=['POST'])
 @login_required
 def mintos_import_preview():
@@ -7188,18 +7194,18 @@ def mintos_import_preview():
         filename = secure_filename(upload.filename)
         if not filename.lower().endswith(MINTOS_EXTENSIONS):
             flash(f"Only {' / '.join(MINTOS_EXTENSIONS)} files can be added here.", 'danger')
-            return redirect(url_for('mintos_import'))
+            return redirect(url_for('import_page'))
         try:
             filename = store_checked_upload(upload, MINTOS_FOLDER, filename, parse_mintos_xlsx)
         except ValueError as exc:
             flash(str(exc), 'danger')
-            return redirect(url_for('mintos_import'))
+            return redirect(url_for('import_page'))
         flash(f'Added {filename} to the Mintos folder.', 'info')
 
     settings, error = parse_mintos_import_settings(db, current_user.id)
     if error:
         flash(error, 'danger')
-        return redirect(url_for('mintos_import'))
+        return redirect(url_for('import_page'))
 
     try:
         plan = build_mintos_import_plan(
@@ -7207,18 +7213,9 @@ def mintos_import_preview():
         )
     except ValueError as exc:
         flash(str(exc), 'danger')
-        return redirect(url_for('mintos_import'))
+        return redirect(url_for('import_page'))
 
-    investment_accounts, mintos_holdings, files, _ = build_mintos_import_context(db, current_user.id)
-    return render_template(
-        'import_mintos.html',
-        investment_accounts=investment_accounts,
-        mintos_holdings=mintos_holdings,
-        files=files,
-        settings=settings,
-        preview=plan,
-        preview_settings_json=json.dumps(settings),
-    )
+    return render_import_page(mintos_preview=(settings, plan))
 
 
 @app.route('/import/mintos/confirm', methods=['POST'])
@@ -7231,13 +7228,13 @@ def mintos_import_confirm():
             raise ValueError
     except ValueError:
         flash('Invalid import settings.', 'danger')
-        return redirect(url_for('mintos_import'))
+        return redirect(url_for('import_page'))
 
     try:
         message = run_mintos_import(db, current_user.id, settings)
     except ValueError as exc:
         flash(str(exc), 'danger')
-        return redirect(url_for('mintos_import'))
+        return redirect(url_for('import_page'))
 
     flash(message, 'success')
     return redirect(url_for('investments'))
@@ -7337,7 +7334,7 @@ def import_synced_source(db, user_id, source, filename, extra=None):
         set_user_setting(db, user_id, f'sync.{source}', status)
         db.commit()
         return [(
-            f'{label}: fetched {filename}. Map its accounts once on Bank Import and confirm; '
+            f'{label}: fetched {filename}. Map its accounts once on the Import page and confirm; '
             'later syncs import automatically.',
             'warning',
         )]
@@ -7394,7 +7391,7 @@ def check_trade_republic_ids(db, user_id, csv_text):
         return None
     return (
         f'Trade Republic: only {matched} of {len(overlap_ids)} fetched rows up to {last_date} match '
-        'already imported ids, so importing would duplicate them. Nothing imported. On Bank Import, set '
+        'already imported ids, so importing would duplicate them. Nothing imported. On the Import page, set '
         f'Trade Republic "Only import from date" to {last_date + timedelta(days=1)} and sync again.'
     )
 
@@ -7820,8 +7817,8 @@ def sync_upload(source):
             return redirect(url_for('sync_page'))
         settings = get_user_setting(db, current_user.id, 'mintos_import', None)
         if not settings:
-            flash(f'Saved {filename}. Import it once on Mintos Import to choose the holding.', 'warning')
-            return redirect(url_for('mintos_import'))
+            flash(f'Saved {filename}. Import it once in Mintos below to choose the holding.', 'warning')
+            return redirect(url_for('import_page'))
         try:
             flash(run_mintos_import(db, current_user.id, settings), 'success')
         except ValueError as exc:
@@ -7861,7 +7858,7 @@ def sync_upload(source):
             flash_sync_messages(run_sync_step(
                 other['label'], lambda key=key: import_synced_source(db, current_user.id, key, filename)))
     if not imported_any:
-        flash(f'Saved {filename}, but no rows were read from it. Check it on Bank Import.', 'warning')
+        flash(f'Saved {filename}, but no rows were read from it. Check it on the Import page.', 'warning')
     return redirect(url_for('sync_page'))
 
 
@@ -8056,9 +8053,10 @@ def decode_uploaded_text(raw):
         return raw.decode('cp1252')
 
 
-@app.route('/import', methods=['GET', 'POST'])
+@app.route('/import', methods=['POST'])
 @login_required
 def import_csv():
+    """The Import page's CSV file: one account's transactions."""
     db = get_db()
     accounts = db.execute('SELECT * FROM accounts WHERE user_id = ? ORDER BY name',
                          (current_user.id,)).fetchall()
@@ -8066,165 +8064,159 @@ def import_csv():
                            (current_user.id,)).fetchall()
     categories_by_id = {cat['id']: cat for cat in categories}
 
-    if request.method == 'POST':
-        file = request.files.get('file')
-        if not file or not file.filename:
-            flash('No file selected.', 'danger')
-            return redirect(url_for('import_csv'))
+    file = request.files.get('file')
+    if not file or not file.filename:
+        flash('No file selected.', 'danger')
+        return redirect(url_for('import_page', tab='csv'))
 
-        if not file.filename.lower().endswith('.csv'):
-            flash('Please upload a CSV file.', 'danger')
-            return redirect(url_for('import_csv'))
+    if not file.filename.lower().endswith('.csv'):
+        flash('Please upload a CSV file.', 'danger')
+        return redirect(url_for('import_page', tab='csv'))
 
-        account = next((acc for acc in accounts if str(acc['id']) == request.form.get('account_id')), None)
-        if not account:
-            flash('Please select an account.', 'danger')
-            return redirect(url_for('import_csv'))
+    account = next((acc for acc in accounts if str(acc['id']) == request.form.get('account_id')), None)
+    if not account:
+        flash('Please select an account.', 'danger')
+        return redirect(url_for('import_page', tab='csv'))
 
-        default_category_id = request.form.get('default_category_id', type=int)
-        if default_category_id not in categories_by_id:
-            default_category_id = None
-        skip_first_row = request.form.get('skip_header') == 'on'
+    default_category_id = request.form.get('default_category_id', type=int)
+    if default_category_id not in categories_by_id:
+        default_category_id = None
+    skip_first_row = request.form.get('skip_header') == 'on'
+
+    try:
+        content = decode_uploaded_text(file.read())
+        delimiter = detect_delimiter(content[:2000])
+        rows = list(csv.reader(io.StringIO(content), delimiter=delimiter))
+    except Exception as e:
+        flash(f'Error reading CSV file: {e}', 'danger')
+        return redirect(url_for('import_page', tab='csv'))
+
+    columns = CSV_IMPORT_POSITIONAL
+    first_row_num = 1
+    max_fields = None
+    if skip_first_row and rows:
+        header = [col.strip().lstrip('﻿').upper() for col in rows[0]]
+        if not {'DATE', 'AMOUNT'} <= set(header):
+            flash(
+                'Invalid CSV header. Expected DATE and AMOUNT columns, optionally with '
+                'ID_TRANSACTION, CATEGORY, DESCRIPTION, PAYEE and TRANSACTION_TYPE.',
+                'danger'
+            )
+            return redirect(url_for('import_page', tab='csv'))
+        columns = {name: header.index(name) for name in CSV_IMPORT_COLUMNS if name in header}
+        header_len = len(rows[0])
+        rows = rows[1:]
+        first_row_num = 2
+        # A row longer than the header had an unquoted delimiter that shifted every
+        # later column. Many bank exports end each data row with a separator the
+        # header lacks, so one empty extra field is fine when most rows have it.
+        data_rows = [row for row in rows if any(value.strip() for value in row)]
+        padded = sum(1 for row in data_rows if len(row) == header_len + 1 and not row[header_len].strip())
+        max_fields = header_len + (1 if data_rows and padded * 2 > len(data_rows) else 0)
+
+    set_user_setting(db, current_user.id, 'csv_import_account_id', account['id'])
+    rules = load_category_rules(db, current_user.id)
+    counts = {'inserted': 0, 'updated': 0}
+    skipped_count = 0
+    errors = []
+    occurrences = defaultdict(int)
+
+    for row_num, row in enumerate(rows, first_row_num):
+        def cell(name):
+            index = columns.get(name)
+            # The 'Export Transactions (CSV)' file is accepted here, so undo its escaping.
+            return spreadsheet_unescape(row[index].strip()) if index is not None and index < len(row) else ''
+
+        if not any(value.strip() for value in row):
+            continue
+        if max_fields is not None and (
+            len(row) > max_fields or (len(row) > header_len and row[header_len].strip())
+        ):
+            errors.append(f'Row {row_num}: more fields than the header (an unquoted "{delimiter}"?)')
+            skipped_count += 1
+            continue
+        try:
+            date_value = parse_import_date(cell('DATE'))
+            amount = parse_amount_string(cell('AMOUNT'))
+        except ValueError as exc:
+            errors.append(f'Row {row_num}: {exc}')
+            skipped_count += 1
+            continue
+
+        description = cell('DESCRIPTION')
+        payee = cell('PAYEE')
+        category_csv = cell('CATEGORY')
+        trans_type = cell('TRANSACTION_TYPE').lower()
+        explicit_type = trans_type in ('income', 'expense', 'transfer')
+        if not explicit_type:
+            trans_type = 'income' if amount >= 0 else 'expense'
+
+        found_category_id, by_rule = match_import_category(
+            current_user.id, rules, categories, description, payee, category_csv, amount=amount
+        )
+        matched_category_id = found_category_id or default_category_id
+        matched_category = categories_by_id.get(matched_category_id)
+        # This app's own CSV export is accepted here: its CATEGORY is one of your
+        # categories (say an expense category "Ahorros") and its TRANSACTION_TYPE is
+        # explicit, so the transfer-like-name guess only applies to other files.
+        own_category = any(
+            cat['name'].strip().lower() == category_csv.strip().lower() and cat['category_type'] != 'transfer'
+            for cat in categories
+        )
+        # Without a TRANSACTION_TYPE, a transfer category makes the row a transfer
+        # regardless of amount sign; an explicit type in the file always wins (an
+        # expense you filed under "Transfer" stays an expense).
+        if not explicit_type and (
+            (matched_category and matched_category['category_type'] == 'transfer')
+            or (not by_rule and not own_category and is_transfer_like_category(category_csv))
+        ):
+            trans_type = 'transfer'
+
+        id_transaction = cell('ID_TRANSACTION')
+        if not id_transaction:
+            # Stable id from the row content so re-importing the file updates
+            # instead of duplicating (occurrence index keeps identical rows apart).
+            key = (account['id'], date_value, f'{amount:.2f}', description, payee)
+            occurrences[key] += 1
+            id_transaction = synthetic_bank_id('csv', *key, occurrences[key])
 
         try:
-            content = decode_uploaded_text(file.read())
-            delimiter = detect_delimiter(content[:2000])
-            rows = list(csv.reader(io.StringIO(content), delimiter=delimiter))
+            outcome = upsert_transaction_by_external_id(
+                db, current_user.id,
+                {
+                    'account_id': account['id'],
+                    'category_id': matched_category_id,
+                    'transaction_type': trans_type,
+                    'amount': amount,
+                    'description': description,
+                    'payee': payee,
+                    'date': date_value,
+                    'id_transaction': id_transaction,
+                },
+                [id_transaction],
+                account_scope=account['id'],
+            )
+            counts[outcome] += 1
         except Exception as e:
-            flash(f'Error reading CSV file: {e}', 'danger')
-            return redirect(url_for('import_csv'))
+            errors.append(f"Row {row_num}: {e}")
+            skipped_count += 1
 
-        columns = CSV_IMPORT_POSITIONAL
-        first_row_num = 1
-        max_fields = None
-        if skip_first_row and rows:
-            header = [col.strip().lstrip('﻿').upper() for col in rows[0]]
-            if not {'DATE', 'AMOUNT'} <= set(header):
-                flash(
-                    'Invalid CSV header. Expected DATE and AMOUNT columns, optionally with '
-                    'ID_TRANSACTION, CATEGORY, DESCRIPTION, PAYEE and TRANSACTION_TYPE.',
-                    'danger'
-                )
-                return redirect(url_for('import_csv'))
-            columns = {name: header.index(name) for name in CSV_IMPORT_COLUMNS if name in header}
-            header_len = len(rows[0])
-            rows = rows[1:]
-            first_row_num = 2
-            # A row longer than the header had an unquoted delimiter that shifted every
-            # later column. Many bank exports end each data row with a separator the
-            # header lacks, so one empty extra field is fine when most rows have it.
-            data_rows = [row for row in rows if any(value.strip() for value in row)]
-            padded = sum(1 for row in data_rows if len(row) == header_len + 1 and not row[header_len].strip())
-            max_fields = header_len + (1 if data_rows and padded * 2 > len(data_rows) else 0)
+    db.commit()
 
-        set_user_setting(db, current_user.id, 'csv_import_account_id', account['id'])
-        rules = load_category_rules(db, current_user.id)
-        counts = {'inserted': 0, 'updated': 0}
-        skipped_count = 0
-        errors = []
-        occurrences = defaultdict(int)
+    if counts['inserted'] or counts['updated']:
+        flash(
+            f"Successfully imported {counts['inserted']} new transactions and updated {counts['updated']} existing transactions.",
+            'success'
+        )
+    if skipped_count > 0:
+        flash(f'Skipped {skipped_count} rows.', 'warning')
+    if errors and len(errors) <= 5:
+        for error in errors:
+            flash(error, 'danger')
+    elif errors:
+        flash(f'There were {len(errors)} errors during import.', 'danger')
 
-        for row_num, row in enumerate(rows, first_row_num):
-            def cell(name):
-                index = columns.get(name)
-                # The 'Export Transactions (CSV)' file is accepted here, so undo its escaping.
-                return spreadsheet_unescape(row[index].strip()) if index is not None and index < len(row) else ''
-
-            if not any(value.strip() for value in row):
-                continue
-            if max_fields is not None and (
-                len(row) > max_fields or (len(row) > header_len and row[header_len].strip())
-            ):
-                errors.append(f'Row {row_num}: more fields than the header (an unquoted "{delimiter}"?)')
-                skipped_count += 1
-                continue
-            try:
-                date_value = parse_import_date(cell('DATE'))
-                amount = parse_amount_string(cell('AMOUNT'))
-            except ValueError as exc:
-                errors.append(f'Row {row_num}: {exc}')
-                skipped_count += 1
-                continue
-
-            description = cell('DESCRIPTION')
-            payee = cell('PAYEE')
-            category_csv = cell('CATEGORY')
-            trans_type = cell('TRANSACTION_TYPE').lower()
-            explicit_type = trans_type in ('income', 'expense', 'transfer')
-            if not explicit_type:
-                trans_type = 'income' if amount >= 0 else 'expense'
-
-            found_category_id, by_rule = match_import_category(
-                current_user.id, rules, categories, description, payee, category_csv, amount=amount
-            )
-            matched_category_id = found_category_id or default_category_id
-            matched_category = categories_by_id.get(matched_category_id)
-            # This app's own CSV export is accepted here: its CATEGORY is one of your
-            # categories (say an expense category "Ahorros") and its TRANSACTION_TYPE is
-            # explicit, so the transfer-like-name guess only applies to other files.
-            own_category = any(
-                cat['name'].strip().lower() == category_csv.strip().lower() and cat['category_type'] != 'transfer'
-                for cat in categories
-            )
-            # Without a TRANSACTION_TYPE, a transfer category makes the row a transfer
-            # regardless of amount sign; an explicit type in the file always wins (an
-            # expense you filed under "Transfer" stays an expense).
-            if not explicit_type and (
-                (matched_category and matched_category['category_type'] == 'transfer')
-                or (not by_rule and not own_category and is_transfer_like_category(category_csv))
-            ):
-                trans_type = 'transfer'
-
-            id_transaction = cell('ID_TRANSACTION')
-            if not id_transaction:
-                # Stable id from the row content so re-importing the file updates
-                # instead of duplicating (occurrence index keeps identical rows apart).
-                key = (account['id'], date_value, f'{amount:.2f}', description, payee)
-                occurrences[key] += 1
-                id_transaction = synthetic_bank_id('csv', *key, occurrences[key])
-
-            try:
-                outcome = upsert_transaction_by_external_id(
-                    db, current_user.id,
-                    {
-                        'account_id': account['id'],
-                        'category_id': matched_category_id,
-                        'transaction_type': trans_type,
-                        'amount': amount,
-                        'description': description,
-                        'payee': payee,
-                        'date': date_value,
-                        'id_transaction': id_transaction,
-                    },
-                    [id_transaction],
-                    account_scope=account['id'],
-                )
-                counts[outcome] += 1
-            except Exception as e:
-                errors.append(f"Row {row_num}: {e}")
-                skipped_count += 1
-
-        db.commit()
-
-        if counts['inserted'] or counts['updated']:
-            flash(
-                f"Successfully imported {counts['inserted']} new transactions and updated {counts['updated']} existing transactions.",
-                'success'
-            )
-        if skipped_count > 0:
-            flash(f'Skipped {skipped_count} rows.', 'warning')
-        if errors and len(errors) <= 5:
-            for error in errors:
-                flash(error, 'danger')
-        elif errors:
-            flash(f'There were {len(errors)} errors during import.', 'danger')
-
-        return redirect(url_for('transactions'))
-
-    return render_template(
-        'import.html', accounts=accounts, categories=categories,
-        last_account_id=get_user_setting(db, current_user.id, 'csv_import_account_id'),
-    )
+    return redirect(url_for('transactions'))
 
 
 @app.route('/export/transactions')
@@ -8378,7 +8370,7 @@ def export_full_xlsx():
         openpyxl = importlib.import_module('openpyxl')
     except ImportError:
         flash('openpyxl is required for XLSX export. Install it from requirements.txt.', 'danger')
-        return redirect(url_for('import_csv'))
+        return redirect(url_for('import_page', tab='backup'))
 
     db = get_db()
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -8434,12 +8426,12 @@ def export_full_xlsx():
 def import_categories_csv():
     if 'categories_file' not in request.files:
         flash('No categories file selected.', 'danger')
-        return redirect(url_for('import_csv'))
+        return redirect(url_for('import_page', tab='backup'))
 
     file = request.files['categories_file']
     if not file or not file.filename:
         flash('No categories file selected.', 'danger')
-        return redirect(url_for('import_csv'))
+        return redirect(url_for('import_page', tab='backup'))
 
     db = get_db()
     try:
@@ -8450,7 +8442,7 @@ def import_categories_csv():
     except Exception as exc:
         flash(f'Failed to import categories: {exc}', 'danger')
 
-    return redirect(url_for('import_csv'))
+    return redirect(url_for('import_page', tab='backup'))
 
 
 @app.route('/import/rules', methods=['POST'])
@@ -8458,12 +8450,12 @@ def import_categories_csv():
 def import_rules_csv():
     if 'rules_file' not in request.files:
         flash('No rules file selected.', 'danger')
-        return redirect(url_for('import_csv'))
+        return redirect(url_for('import_page', tab='backup'))
 
     file = request.files['rules_file']
     if not file or not file.filename:
         flash('No rules file selected.', 'danger')
-        return redirect(url_for('import_csv'))
+        return redirect(url_for('import_page', tab='backup'))
 
     db = get_db()
     try:
@@ -8486,7 +8478,7 @@ def import_rules_csv():
     except Exception as exc:
         flash(f'Failed to import rules: {exc}', 'danger')
 
-    return redirect(url_for('import_csv'))
+    return redirect(url_for('import_page', tab='backup'))
 
 
 def backup_member_rows(package, name):
@@ -8516,12 +8508,12 @@ def check_backup_zip_limits(package):
 def import_full_package():
     if 'package_file' not in request.files:
         flash('No backup package selected.', 'danger')
-        return redirect(url_for('import_csv'))
+        return redirect(url_for('import_page', tab='backup'))
 
     file = request.files['package_file']
     if not file or not file.filename:
         flash('No backup package selected.', 'danger')
-        return redirect(url_for('import_csv'))
+        return redirect(url_for('import_page', tab='backup'))
 
     filename = file.filename.lower()
     db = get_db()
@@ -8558,7 +8550,7 @@ def import_full_package():
             transaction_rows = read_xlsx_sheet_rows(io.BytesIO(raw), 'Transactions')
         else:
             flash('Unsupported package format. Use .zip or .xlsx.', 'danger')
-            return redirect(url_for('import_csv'))
+            return redirect(url_for('import_page', tab='backup'))
 
         account_cache, created_accounts = upsert_accounts_from_rows(db, current_user.id, account_rows)
         category_cache, inserted_categories, updated_categories = upsert_categories_from_rows(db, current_user.id, category_rows)
@@ -8588,7 +8580,7 @@ def import_full_package():
         db.rollback()
         flash(f'Failed to import backup package: {exc}', 'danger')
 
-    return redirect(url_for('import_csv'))
+    return redirect(url_for('import_page', tab='backup'))
 
 
 # Category routes

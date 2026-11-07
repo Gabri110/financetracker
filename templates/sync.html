@@ -10,7 +10,7 @@
     {% if source.last_sync.result == 'imported' %}
     — {{ source.last_sync.imported }} new, {{ source.last_sync.updated }} updated.
     {% elif source.last_sync.result == 'needs_setup' %}
-    — fetched, waiting for account mapping on <a href="{{ url_for('bank_import') }}">Bank Import</a>.
+    — fetched, waiting for account mapping on <a href="{{ url_for('import_page', _anchor='source-' ~ source.key) }}">Import</a>.
     {% endif %}
     {% else %}
     Never synced from here.
@@ -19,7 +19,7 @@
 {% if not source.has_settings %}
 <div class="alert alert-warning small py-2">
     Not set up yet: the first sync only fetches the data. Then map the accounts and confirm once on
-    <a href="{{ url_for('bank_import') }}">Bank Import</a>; later syncs import automatically.
+    <a href="{{ url_for('import_page', _anchor='source-' ~ source.key) }}">Import</a>; later syncs import automatically.
 </div>
 {% endif %}
 {% endmacro %}
@@ -186,7 +186,7 @@
                 <div class="small text-muted mb-2">{{ mintos.files | length }} statement file(s) on disk.</div>
                 {% if not mintos.has_settings %}
                 <div class="alert alert-warning small py-2">
-                    Not set up yet: import a statement once on <a href="{{ url_for('mintos_import') }}">Mintos Import</a> to choose the holding.
+                    Not set up yet: import a statement once on <a href="{{ url_for('import_page', _anchor='source-mintos') }}">Import</a> to choose the holding.
                 </div>
                 {% endif %}
                 <form method="POST" action="{{ url_for('sync_upload', source='mintos') }}" enctype="multipart/form-data" class="d-flex flex-wrap gap-2">

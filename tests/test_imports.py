@@ -238,6 +238,21 @@ def test_csv_import_columns_by_name_and_idempotent(client, db, user_id):
     assert f'value="{account_id}" selected' in page
 
 
+def test_import_page_has_every_importer_in_its_tabs(client, db, user_id):
+    make_investment_account(db, user_id)
+    page = client.get('/import').get_data(as_text=True)
+    # The bank sources and Mintos, a CSV file of one account and backups, on one page.
+    for part in ('id="source-revolut"', 'id="source-edenred_restaurant"', 'id="source-mintos"',
+                 'action="/import"', 'action="/import/full"', 'href="/export/database"'):
+        assert part in page, part
+    assert 'fade show active" id="statements-pane"' in page
+
+    assert 'fade show active" id="backup-pane"' in client.get('/import?tab=backup').get_data(as_text=True)
+    # A CSV that can't be imported comes back to its own tab.
+    response = client.post('/import', data={}, content_type='multipart/form-data')
+    assert response.headers['Location'].endswith('/import?tab=csv')
+
+
 def read_zip_tables(payload):
     archive = zipfile.ZipFile(io.BytesIO(payload))
     return {name: archive.read(name).decode('utf-8') for name in archive.namelist()}

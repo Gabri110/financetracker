@@ -711,7 +711,7 @@ class EnableBankingClient:
 
 
 def open_banking_account_key(account):
-    """Key of a consented bank account for the Bank Import mapping: the IBAN, else
+    """Key of a consented bank account for the Import page mapping: the IBAN, else
     Enable Banking's identification_hash, which stays the same when the consent is
     renewed (the uid doesn't, so the account would need mapping again)."""
     return account['iban'] or account.get('identification_hash') or account['uid']

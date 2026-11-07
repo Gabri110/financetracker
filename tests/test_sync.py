@@ -395,7 +395,7 @@ def test_open_banking_import_maps_rows_by_iban_and_is_idempotent(app, db, user_i
         (eb_account('uid-b', IBAN_B), [eb_transaction('b1', '50.00', 'CRDT')]),
         (eb_account('uid-c', IBAN_C), [eb_transaction('c1', '7.00', 'DBIT')]),
     ))
-    # As saved by the Bank Import form: ids as strings, an IBAN left unmapped.
+    # As saved by the Import page's form: ids as strings, an IBAN left unmapped.
     settings = {
         'currency_accounts': {IBAN_A.lower(): str(main), IBAN_B: savings, IBAN_C: ''},
         'enabled_currencies': [IBAN_A, IBAN_B, IBAN_C],
@@ -421,7 +421,7 @@ def test_revolut_sync_needs_one_manual_import_then_imports(client, db, user_id, 
     revolut.transactions = [revolut_tx('l1', -350, 2), revolut_tx('l2', -1200, 3)]
 
     page = page_text(client.post('/sync/revolut', data={'curl': REVOLUT_CURL}, follow_redirects=True))
-    assert 'Map its accounts once on Bank Import' in page
+    assert 'Map its accounts once on the Import page' in page
     assert len(folder_files('revolut')) == 1  # the fetched file waits in the drop folder
     assert setting(db, user_id, 'sync.revolut')['result'] == 'needs_setup'
     assert transaction_rows(db) == []
@@ -866,9 +866,9 @@ def test_archived_sources_stay_off_the_sync_page(client, db, user_id):
     assert {'revolut', 'trade_republic', 'bankinter', 'ing', 'edenred_restaurant'} <= keys
     assert keys.isdisjoint({'b100', 'iberia_cards', 'myinvestor'})
 
-    # ...but their historic exports can still be imported from Bank Import.
+    # ...but their historic exports can still be imported from the Import page.
     make_account(db, user_id)  # the page lists sources once an account exists
-    page = page_text(client.get('/import/bank'))
+    page = page_text(client.get('/import'))
     assert 'Archived sources (3)' in page
     assert all(label in page for label in ('B100', 'Iberia Cards', 'MyInvestor'))
 
@@ -1102,7 +1102,7 @@ def test_a_broken_new_file_is_reported_once(client, db, user_id):
 
 
 def test_files_of_a_source_never_imported_wait_for_bank_import(client, db, user_id):
-    # Mapping the account is done once by hand on Bank Import.
+    # Mapping the account is done once by hand on the Import page.
     edenred_file('Edenred_Movimientos_Cuenta_Restaurante_20260101.xlsx', 12.5, 3)
     assert 'id="auto-sync"' not in client.get('/dashboard').get_data(as_text=True)
 

@@ -1,216 +1,679 @@
 {% extends "base.html" %}
 {% from '_macros.html' import category_optgroups %}
 
-{% block title %}Import Transactions - Personal Finance{% endblock %}
+{% block title %}Import - Personal Finance{% endblock %}
 
 {% block content %}
 <div class="page-header">
-    <h1><i class="bi bi-cloud-upload"></i> Import Transactions</h1>
+    <h1><i class="bi bi-cloud-upload"></i> Import</h1>
 </div>
 
 <div class="row justify-content-center">
-    <div class="col-md-8 col-lg-6">
-        <div class="card mb-4">
-            <div class="card-header">
-                <i class="bi bi-cloud-download"></i> Export Data
-            </div>
-            <div class="card-body">
-                <div class="d-grid gap-2">
-                    <a class="btn btn-outline-primary" href="{{ url_for('export_transactions') }}">
-                        <i class="bi bi-filetype-csv"></i> Export Transactions (CSV)
-                    </a>
-                    <a class="btn btn-outline-primary" href="{{ url_for('export_categories') }}">
-                        <i class="bi bi-tags"></i> Export Categories (CSV)
-                    </a>
-                    <a class="btn btn-outline-primary" href="{{ url_for('export_rules') }}">
-                        <i class="bi bi-funnel"></i> Export Rules (CSV)
-                    </a>
-                    <a class="btn btn-outline-success" href="{{ url_for('export_full_zip') }}">
-                        <i class="bi bi-file-earmark-zip"></i> Export Accounts &amp; Transactions (ZIP + CSV)
-                    </a>
-                    <a class="btn btn-outline-success" href="{{ url_for('export_full_xlsx') }}">
-                        <i class="bi bi-file-earmark-spreadsheet"></i> Export Accounts &amp; Transactions (Excel)
-                    </a>
-                    <a class="btn btn-success" href="{{ url_for('export_database') }}">
-                        <i class="bi bi-database-down"></i> Complete Backup (database file)
-                    </a>
-                </div>
-                <div class="form-text mt-2">
-                    The ZIP/Excel exports hold accounts, categories, rules and transactions only.
-                    The database file is the complete backup (investments, budgets, settings too).
-                </div>
-            </div>
-        </div>
+    <div class="col-md-10 col-lg-8">
 
-        <div class="card">
-            <div class="card-body p-4">
-                {% if not accounts %}
-                <div class="alert alert-warning">
-                    <i class="bi bi-exclamation-triangle"></i>
-                    You need to create an account first before importing transactions.
-                    <a href="{{ url_for('add_account') }}">Create Account</a>
+        <ul class="nav nav-tabs mb-4" id="import-tabs" role="tablist">
+            {% for key, label, icon in [('statements', 'Statements', 'bi-bank2'), ('csv', 'CSV file', 'bi-filetype-csv'), ('backup', 'Backup', 'bi-database')] %}
+            <li class="nav-item" role="presentation">
+                <button class="nav-link {% if tab == key %}active{% endif %}" id="{{ key }}-tab" type="button" role="tab"
+                        data-bs-toggle="tab" data-bs-target="#{{ key }}-pane" data-tab="{{ key }}"
+                        aria-controls="{{ key }}-pane" aria-selected="{{ 'true' if tab == key else 'false' }}">
+                    <i class="bi {{ icon }}"></i> {{ label }}
+                </button>
+            </li>
+            {% endfor %}
+        </ul>
+
+        <div class="tab-content">
+
+        {# Statements: every bank source and Mintos. #}
+        <div class="tab-pane fade {% if tab == 'statements' %}show active{% endif %}" id="statements-pane" role="tabpanel" aria-labelledby="statements-tab" tabindex="0">
+            <p class="text-muted small">
+                Each source imports every file in its folder, so importing again is safe. The
+                <a href="{{ url_for('sync_page') }}">Sync</a> page imports new files with the settings you confirm here.
+            </p>
+
+            {% if not accounts %}
+            <div class="alert alert-warning">
+                <i class="bi bi-exclamation-triangle"></i>
+                You need to create an account first before importing transactions.
+                <a href="{{ url_for('add_account') }}">Create Account</a>
+            </div>
+            {% else %}
+
+            {% macro source_card(source_key, source) %}
+            {% set settings = source.settings %}
+            <div class="card mb-4" id="source-{{ source_key }}">
+                <div class="card-header">
+                    <i class="bi bi-bank"></i> {{ source.label }}
                 </div>
-                {% else %}
-                <form method="POST" enctype="multipart/form-data">
-                    <div class="mb-4">
-                        <label for="file" class="form-label">CSV File *</label>
-                        <input type="file" class="form-control" id="file" name="file" accept=".csv" required>
-                        <div class="form-text">
-                            Expected format: ID_TRANSACTION, DATE, AMOUNT, CATEGORY, DESCRIPTION
-                            (with a header row you may also add PAYEE and TRANSACTION_TYPE, in any order)
-                        </div>
+                <div class="card-body">
+                    {% if source.error %}
+                    <div class="alert alert-danger">
+                        <i class="bi bi-exclamation-triangle"></i> {{ source.error }}
                     </div>
+                    {% endif %}
 
                     <div class="mb-3">
-                        <label for="account_id" class="form-label">Import to Account *</label>
-                        <select class="form-select" id="account_id" name="account_id" required>
-                            <option value="">Select account...</option>
-                            {% for account in accounts %}
-                            <option value="{{ account.id }}" {% if account.id == last_account_id %}selected{% endif %}>
-                                {{ account.name }} ({{ account.account_type | capitalize }})
-                            </option>
+                        <span class="form-label fw-bold">Detected files (all are processed, newest wins on overlaps)</span>
+                        {% if source.files %}
+                        <ul class="small mb-0">
+                            {% for file in source.files %}
+                            <li><code>{{ file }}</code></li>
                             {% endfor %}
-                        </select>
+                        </ul>
+                        {% else %}
+                        <div class="form-text">No {{ source.extensions | join(' / ') }} files found in <code>{{ source.folder }}/</code>. Upload one below.</div>
+                        {% endif %}
                     </div>
+
+                    <form method="POST" action="{{ url_for('bank_import_preview') }}" enctype="multipart/form-data">
+                        <input type="hidden" name="source" value="{{ source_key }}">
+
+                        <div class="mb-3">
+                            <label class="form-label">Add another export (optional)</label>
+                            <input type="file" class="form-control" name="new_file" accept="{{ source.extensions | join(',') }}">
+                        </div>
+
+                        {% if source.multi_currency %}
+                        {% if source.currencies %}
+                        <div class="mb-3">
+                            {% if source.open_banking %}
+                            <span class="form-label fw-bold">Bank accounts found</span>
+                            <div class="form-text mb-2">Each enabled bank account (IBAN) is imported into the selected account.</div>
+                            {% else %}
+                            <span class="form-label fw-bold">Currencies found</span>
+                            <div class="form-text mb-2">Each enabled currency is merged (current account + vaults) into the selected account.</div>
+                            {% endif %}
+                            {% for entry in source.currencies %}
+                            {% set currency = entry.currency %}
+                            <input type="hidden" name="currencies" value="{{ currency }}">
+                            <div class="row g-2 align-items-center mb-2">
+                                <div class="col-auto">
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" id="enabled_{{ source_key }}_{{ loop.index }}" name="enabled_{{ currency }}"
+                                               {% if (settings.enabled_currencies and currency in settings.enabled_currencies)
+                                                     or (not settings.enabled_currencies and not settings.currency_accounts) %}checked{% endif %}>
+                                        <label class="form-check-label" for="enabled_{{ source_key }}_{{ loop.index }}">
+                                            <strong>{{ currency }}</strong> <span class="text-muted small">({{ entry.count }} rows)</span>
+                                        </label>
+                                    </div>
+                                </div>
+                                <div class="col">
+                                    <select class="form-select form-select-sm" name="account_{{ currency }}">
+                                        <option value="">Skip — no account</option>
+                                        {% for account in accounts %}
+                                        <option value="{{ account.id }}"
+                                                {% if settings.currency_accounts and settings.currency_accounts.get(currency)|string == account.id|string %}selected{% endif %}>
+                                            {{ account.name }} ({{ account.currency }}, {{ account.account_type | capitalize }})
+                                        </option>
+                                        {% endfor %}
+                                    </select>
+                                </div>
+                            </div>
+                            {% endfor %}
+                        </div>
+                        {% endif %}
+                        {% else %}
+                        <div class="mb-3">
+                            <label class="form-label">{% if source.investments %}Cash account{% else %}Account{% endif %} *</label>
+                            <select class="form-select" name="account_id" required>
+                                <option value="">Select account...</option>
+                                {% for account in accounts %}
+                                <option value="{{ account.id }}"
+                                        {% if settings.account_id|string == account.id|string %}selected{% endif %}>
+                                    {{ account.name }} ({{ account.currency }}, {{ account.account_type | capitalize }})
+                                </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        {% endif %}
+                        {% if source.investments %}
+                        <div class="mb-3">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="create_investments_{{ source_key }}" name="create_investments"
+                                       {% if settings.create_investments or (settings.create_investments is not defined and source.investments_default) %}checked{% endif %}>
+                                <label class="form-check-label" for="create_investments_{{ source_key }}">
+                                    {{ source.investments_label }}
+                                </label>
+                            </div>
+                            <select class="form-select mt-2" name="investment_account_id">
+                                <option value="">Select investment account...</option>
+                                {% for account in investment_accounts %}
+                                <option value="{{ account.id }}"
+                                        {% if settings.investment_account_id|string == account.id|string %}selected{% endif %}>
+                                    {{ account.name }} ({{ account.currency }})
+                                </option>
+                                {% endfor %}
+                            </select>
+                            {% if not investment_accounts %}
+                            <div class="form-text">No dashboard investment accounts exist yet — create one under Investments.</div>
+                            {% endif %}
+                        </div>
+                        {% endif %}
+
+                        <div class="mb-3">
+                            <label class="form-label">Only import from date (optional)</label>
+                            <input type="date" class="form-control" name="from_date" value="{{ settings.from_date or '' }}">
+                            <div class="form-text">Re-importing overlapping data is safe: rows are matched by transaction ID.</div>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label" for="transfer_patterns_{{ source_key }}">Treat as transfer (optional, one pattern per line)</label>
+                            <textarea class="form-control" id="transfer_patterns_{{ source_key }}" name="transfer_patterns" rows="2"
+                                      placeholder="e.g. Iberia Cards">{{ (settings.transfer_patterns or []) | join('\n') }}</textarea>
+                            <div class="form-text">
+                                Rows whose description or payee contains one of these texts (case-insensitive) are imported as transfers,
+                                so they don't count as income/expense — e.g. a credit-card bill paid from this account.
+                            </div>
+                        </div>
+
+                        <button type="submit" class="btn btn-primary" {% if not source.files %}disabled{% endif %}>
+                            <i class="bi bi-search"></i> Preview Import
+                        </button>
+                    </form>
+                </div>
+            </div>
+
+            {% if preview and preview_source == source_key %}
+            <div class="card mb-4 border-primary import-preview">
+                <div class="card-header bg-primary text-white">
+                    <i class="bi bi-clipboard-check"></i> Preview — {{ preview.label }}
+                </div>
+                <div class="card-body">
+                    <div class="table-responsive">
+                        <table class="table table-sm small">
+                            <thead>
+                                <tr>
+                                    <th>Currency</th>
+                                    <th>Rows</th>
+                                    <th>To import</th>
+                                    <th>Account</th>
+                                    <th>Income</th>
+                                    <th>Expenses</th>
+                                    <th>Transfers</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for stats in preview.currencies %}
+                                <tr {% if not stats.enabled or not stats.account_id %}class="text-muted"{% endif %}>
+                                    <td><strong>{{ stats.currency }}</strong></td>
+                                    <td>{{ stats.count }}</td>
+                                    <td>{{ stats.kept }}</td>
+                                    <td>
+                                        {% if stats.enabled and stats.account_id %}
+                                        {{ stats.account_name }}
+                                        {% if stats.currency_mismatch %}
+                                        <span class="badge bg-warning text-dark" title="Account currency differs from the CSV currency">currency mismatch</span>
+                                        {% endif %}
+                                        {% else %}
+                                        <em>skipped — {% if not stats.enabled %}disabled{% else %}no account mapped{% endif %}</em>
+                                        {% endif %}
+                                    </td>
+                                    <td>{% if stats.kept %}{{ format_currency(stats.income, stats.amount_currency) }}{% else %}—{% endif %}</td>
+                                    <td>{% if stats.kept %}{{ format_currency(stats.expense, stats.amount_currency) }}{% else %}—{% endif %}</td>
+                                    <td>{{ stats.transfers }}</td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <ul class="small mb-3">
+                        {% for file in preview.files %}
+                        <li><code>{{ file.name }}</code>: {{ file.row_count }} usable rows</li>
+                        {% endfor %}
+                        {% if preview.cross_file_duplicates %}
+                        <li>{{ preview.cross_file_duplicates }} rows appeared in several files (newest file used)</li>
+                        {% endif %}
+                        {% for state, count in preview.skipped_states.items() %}
+                        <li>{{ count }} rows skipped ({{ state }})</li>
+                        {% endfor %}
+                        {% if preview.skipped_before_date %}
+                        <li>{{ preview.skipped_before_date }} rows skipped (before from-date)</li>
+                        {% endif %}
+                        {% if preview.skipped_bank_feed %}
+                        <li>{{ preview.skipped_bank_feed }} rows skipped (Revolut's cash comes from the
+                            {% if preview_source == 'revolut' %}bank feed{% else %}wallet sync{% endif %} there)</li>
+                        {% endif %}
+                        {% if preview.pattern_transfers %}
+                        <li>{{ preview.pattern_transfers }} rows marked as transfer by your patterns</li>
+                        {% endif %}
+                        {% if preview.legacy_matches %}
+                        <li>{{ preview.legacy_matches }} previously imported transactions will be migrated to the new IDs (no duplicates)</li>
+                        {% endif %}
+                    </ul>
+
+                    {% if preview.investment_plan %}
+                    <div class="alert alert-info small">
+                        <strong>Investments → {{ preview.investment_plan.account_name }}:</strong>
+                        {{ preview.investment_plan.new_count }} new operations,
+                        {{ preview.investment_plan.existing_count }} already imported.
+                        {% if preview.investment_plan.new_holdings %}
+                        New holdings: {{ preview.investment_plan.new_holdings | join(', ') }}.
+                        {% endif %}
+                        {% if preview.investment_plan.fund_rows_moved %}
+                        {{ preview.investment_plan.fund_rows_moved }} fund-pocket rows go to the holdings instead of the cash account.
+                        {% endif %}
+                    </div>
+                    {% endif %}
+
+                    {% if preview.samples %}
+                    <h6 class="small fw-bold">Most recent rows</h6>
+                    <div class="table-responsive mb-3">
+                        <table class="table table-sm small">
+                            <thead>
+                                <tr><th>Date</th><th>Type</th><th>Amount</th><th>Category</th><th>Description</th></tr>
+                            </thead>
+                            <tbody>
+                                {% for row in preview.samples %}
+                                <tr>
+                                    <td>{{ row.date }}</td>
+                                    <td>{{ row.transaction_type }}</td>
+                                    <td>{{ format_currency(row.amount, row.currency) }}</td>
+                                    <td>{{ row.category_text }}</td>
+                                    <td class="text-truncate" style="max-width: 280px;">{{ row.description }}</td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    {% endif %}
+
+                    <form method="POST" action="{{ url_for('bank_import_confirm') }}">
+                        <input type="hidden" name="source" value="{{ preview_source }}">
+                        <input type="hidden" name="settings_json" value="{{ preview_settings_json }}">
+                        <div class="d-flex justify-content-between">
+                            <a href="{{ url_for('import_page') }}" class="btn btn-outline-secondary">
+                                <i class="bi bi-x-lg"></i> Cancel
+                            </a>
+                            <button type="submit" class="btn btn-success" {% if not preview.rows %}disabled{% endif %}>
+                                <i class="bi bi-check2-circle"></i> Import {{ preview.rows | length }} Transactions
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+            {% endif %}
+            {% endmacro %}
+
+            {% for source_key, source in sources.items() if not source.archived %}
+            {{ source_card(source_key, source) }}
+            {% endfor %}
+
+            <div class="card mb-4" id="source-mintos">
+                <div class="card-header"><i class="bi bi-graph-up-arrow"></i> Mintos</div>
+                <div class="card-body">
+                    {% if not investment_accounts %}
+                    <div class="alert alert-warning mb-0">
+                        <i class="bi bi-exclamation-triangle"></i>
+                        You need a dashboard investment account first. Create one under
+                        <a href="{{ url_for('investments') }}">Investments</a>.
+                    </div>
+                    {% else %}
+                    <p class="text-muted small">
+                        Deposits and withdrawals move the cost basis of your <strong>Mintos Lending</strong> holding;
+                        the current total value (deposits − withdrawals + net earnings) is booked as an evolution. Export the
+                        <strong>full</strong> account statement (Investors Account Statement) — partial exports
+                        would understate totals. Re-importing the same export is safe.
+                    </p>
 
                     <div class="mb-3">
-                        <label for="default_category_id" class="form-label">Default Category (optional)</label>
-                        <select class="form-select" id="default_category_id" name="default_category_id">
-                            <option value="">No default - leave uncategorized</option>
-                            {{ category_optgroups(categories, None, ('income', 'expense')) }}
-                        </select>
-                        <div class="form-text">
-                            The importer will try to match categories from the CSV. This is used as fallback.
-                        </div>
+                        <span class="form-label fw-bold">Detected files (all processed, newest is authoritative for value)</span>
+                        {% if mintos.files %}
+                        <ul class="small mb-0">{% for file in mintos.files %}<li><code>{{ file }}</code></li>{% endfor %}</ul>
+                        {% else %}
+                        <div class="form-text">No <code>.xlsx</code> files in <code>data/raw/mintos/</code>. Upload one below.</div>
+                        {% endif %}
                     </div>
 
-                    <div class="mb-4">
-                        <div class="form-check">
-                            <input class="form-check-input" type="checkbox" id="skip_header" name="skip_header" checked>
-                            <label class="form-check-label" for="skip_header">
-                                Skip first row (header row)
+                    <form method="POST" action="{{ url_for('mintos_import_preview') }}" enctype="multipart/form-data">
+                        <div class="mb-3">
+                            <label class="form-label">Add another export (optional)</label>
+                            <input type="file" class="form-control" name="new_file" accept=".xlsx">
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Investment account *</label>
+                            <select class="form-select" name="account_id" required>
+                                <option value="">Select investment account...</option>
+                                {% for account in investment_accounts %}
+                                <option value="{{ account.id }}"
+                                        {% if mintos.settings.account_id|string == account.id|string %}selected{% endif %}>
+                                    {{ account.name }} ({{ account.currency }})
+                                </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+
+                        {% if mintos.holdings %}
+                        <div class="mb-3">
+                            <label class="form-label">Mintos Lending holding (optional — auto-detected if blank)</label>
+                            <select class="form-select" name="holding_id">
+                                <option value="">Use / create the holding in the selected account</option>
+                                {% for h in mintos.holdings %}
+                                <option value="{{ h.id }}"
+                                        {% if mintos.settings.holding_id|string == h.id|string %}selected{% endif %}>
+                                    {{ h.asset_name }} — {{ h.account_name }}
+                                </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        {% endif %}
+
+                        <div class="mb-3 form-check">
+                            <input class="form-check-input" type="checkbox" id="create_holding" name="create_holding"
+                                   {% if mintos.settings.create_holding or mintos.settings.create_holding is not defined %}checked{% endif %}>
+                            <label class="form-check-label" for="create_holding">
+                                Create the Mintos Lending holding if none exists in the account
                             </label>
                         </div>
-                    </div>
 
-                    <div class="alert alert-info">
-                        <h6><i class="bi bi-info-circle"></i> Import Notes</h6>
-                        <ul class="mb-0 small">
-                            <li>Supports comma, semicolon, and tab delimiters</li>
-                            <li>Dates: YYYY-MM-DD or DD/MM/YYYY; UTF-8 or Windows-1252 files</li>
-                            <li>European number format supported (1.234,56)</li>
-                            <li>Negative amounts are imported as expenses</li>
-                            <li>Positive amounts are imported as income</li>
-                            <li>Rows with the same ID_TRANSACTION update the earlier import (your categories are kept); rows without one are matched by their content</li>
-                            <li>Categories are auto-matched when possible</li>
-                            <li>Transfer categories (for example, Transferencia interna or Ahorros) are imported as transfer type</li>
-                        </ul>
-                    </div>
-
-                    <div class="d-flex justify-content-between">
-                        <a href="{{ url_for('transactions') }}" class="btn btn-outline-secondary">
-                            <i class="bi bi-arrow-left"></i> Cancel
-                        </a>
-                        <button type="submit" class="btn btn-primary">
-                            <i class="bi bi-cloud-upload"></i> Import Transactions
+                        <button type="submit" class="btn btn-primary" {% if not mintos.files %}disabled{% endif %}>
+                            <i class="bi bi-search"></i> Preview Import
                         </button>
-                    </div>
-                </form>
-                {% endif %}
-            </div>
-        </div>
-
-        <div class="card mt-4">
-            <div class="card-header">
-                <i class="bi bi-tags"></i> Import Categories (CSV)
-            </div>
-            <div class="card-body">
-                <form method="POST" action="{{ url_for('import_categories_csv') }}" enctype="multipart/form-data">
-                    <div class="mb-3">
-                        <label class="form-label">Categories File</label>
-                        <input type="file" class="form-control" name="categories_file" accept=".csv" required>
-                    </div>
-                    <button type="submit" class="btn btn-outline-primary">
-                        <i class="bi bi-cloud-upload"></i> Import Categories
-                    </button>
-                </form>
-            </div>
-        </div>
-
-        <div class="card mt-4">
-            <div class="card-header">
-                <i class="bi bi-funnel"></i> Import Rules (CSV)
-            </div>
-            <div class="card-body">
-                <form method="POST" action="{{ url_for('import_rules_csv') }}" enctype="multipart/form-data">
-                    <div class="mb-3">
-                        <label class="form-label">Rules File</label>
-                        <input type="file" class="form-control" name="rules_file" accept=".csv" required>
-                    </div>
-                    <button type="submit" class="btn btn-outline-primary">
-                        <i class="bi bi-cloud-upload"></i> Import Rules
-                    </button>
-                </form>
-            </div>
-        </div>
-
-        <div class="card mt-4">
-            <div class="card-header">
-                <i class="bi bi-arrow-repeat"></i> Restore Full Backup
-            </div>
-            <div class="card-body">
-                <form method="POST" action="{{ url_for('import_full_package') }}" enctype="multipart/form-data">
-                    <div class="mb-3">
-                        <label class="form-label">Backup File (.zip or .xlsx)</label>
-                        <input type="file" class="form-control" name="package_file" accept=".zip,.xlsx" required>
-                    </div>
-                    <div class="alert alert-info small">
-                        Merge mode: existing records are updated by stable keys where possible and new records are inserted.
-                    </div>
-                    <button type="submit" class="btn btn-success">
-                        <i class="bi bi-arrow-repeat"></i> Restore Backup
-                    </button>
-                </form>
-            </div>
-        </div>
-
-        <!-- Sample Format -->
-        <div class="card mt-4">
-            <div class="card-header">
-                <i class="bi bi-file-earmark-text"></i> Expected CSV Format
-            </div>
-            <div class="card-body">
-                <div class="table-responsive">
-                    <table class="table table-sm small">
-                        <thead>
-                            <tr>
-                                <th>ID_TRANSACTION</th>
-                                <th>DATE</th>
-                                <th>AMOUNT</th>
-                                <th>CATEGORY</th>
-                                <th>DESCRIPTION</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <tr>
-                                <td>txn_0001</td>
-                                <td>2026-01-08</td>
-                                <td>-45.50</td>
-                                <td>Groceries</td>
-                                <td>Supermarket purchase</td>
-                            </tr>
-                            <tr>
-                                <td>txn_0002</td>
-                                <td>2026-01-08</td>
-                                <td>3500.00</td>
-                                <td>Salary</td>
-                                <td>Monthly salary</td>
-                            </tr>
-                        </tbody>
-                    </table>
+                    </form>
+                    {% endif %}
                 </div>
             </div>
+
+            {% if mintos.preview %}
+            {% set plan = mintos.preview %}
+            <div class="card mb-4 border-primary import-preview">
+                <div class="card-header bg-primary text-white">
+                    <i class="bi bi-clipboard-check"></i> Preview — Mintos
+                </div>
+                <div class="card-body">
+                    {% if plan.partial_warning %}
+                    <div class="alert alert-warning small">
+                        <i class="bi bi-exclamation-triangle"></i>
+                        One export looks date-windowed (it starts later than another one). Mintos import
+                        expects the full account statement; totals may be understated.
+                    </div>
+                    {% endif %}
+
+                    <table class="table table-sm small">
+                        <tbody>
+                            {% for movement in plan.movements %}
+                            <tr><th>{{ movement.label }} (cost basis)</th>
+                                <td>{{ format_currency(movement.total, plan.currency) }}
+                                    — <strong>{{ movement.new_count }}</strong> new
+                                    ({{ format_currency(movement.new_total, plan.currency) }}),
+                                    {{ movement.existing_count }} already imported</td></tr>
+                            {% endfor %}
+                            <tr><th>Net earnings (interest + bonuses − tax and fees)</th>
+                                <td>{{ format_currency(plan.net_earnings, plan.currency) }}</td></tr>
+                            <tr><th>Current total value</th>
+                                <td><strong>{{ format_currency(plan.current_total_value, plan.currency) }}</strong></td></tr>
+                            <tr><th>Return to book now</th>
+                                <td>{{ format_currency(plan.gain_to_book, plan.currency) }}</td></tr>
+                            <tr><th>Statement range</th>
+                                <td>{{ plan.date_from }} → {{ plan.statement_end_date }}</td></tr>
+                            <tr><th>Target holding</th>
+                                <td>{% if plan.holding %}{{ plan.holding.asset_name }} (existing){% else %}
+                                    <em>will create a Mintos Lending holding</em>{% endif %}</td></tr>
+                        </tbody>
+                    </table>
+
+                    <ul class="small mb-3">
+                        {% for file in plan.files %}
+                        <li><code>{{ file.name }}</code>: {{ file.row_count }} rows, {{ file.flows }} deposit(s) or withdrawal(s)</li>
+                        {% endfor %}
+                        <li>Row buckets:
+                            {% for bucket, count in plan.bucket_counts.items() %}{{ bucket }}={{ count }}{% if not loop.last %}, {% endif %}{% endfor %}</li>
+                        {% for state, count in plan.skipped.items() %}
+                        <li class="text-danger">{{ count }} rows skipped ({{ state }})</li>
+                        {% endfor %}
+                    </ul>
+
+                    <form method="POST" action="{{ url_for('mintos_import_confirm') }}">
+                        <input type="hidden" name="settings_json" value="{{ mintos.preview_settings_json }}">
+                        <div class="d-flex justify-content-between">
+                            <a href="{{ url_for('import_page') }}" class="btn btn-outline-secondary">
+                                <i class="bi bi-x-lg"></i> Cancel
+                            </a>
+                            <button type="submit" class="btn btn-success">
+                                <i class="bi bi-check2-circle"></i> Import to Mintos Lending
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+            {% endif %}
+
+            {% set archived_keys = sources | dictsort | selectattr('1.archived') | map(attribute='0') | list %}
+            {% if archived_keys %}
+            <details class="mb-4" {% if preview_source in archived_keys %}open{% endif %}>
+                <summary class="mb-3 text-muted">
+                    <i class="bi bi-archive"></i> Archived sources ({{ archived_keys | length }}) — no longer used, kept to re-import historic exports
+                </summary>
+                {% for source_key in archived_keys %}
+                {{ source_card(source_key, sources[source_key]) }}
+                {% endfor %}
+            </details>
+            {% endif %}
+
+            {% endif %}
+        </div>
+
+        {# CSV file: one account's transactions, from a bank without its own importer. #}
+        <div class="tab-pane fade {% if tab == 'csv' %}show active{% endif %}" id="csv-pane" role="tabpanel" aria-labelledby="csv-tab" tabindex="0">
+            <p class="text-muted small">For a bank without its own importer: one account's transactions from a CSV file.</p>
+
+            <div class="card mb-4">
+                <div class="card-body p-4">
+                    {% if not accounts %}
+                    <div class="alert alert-warning">
+                        <i class="bi bi-exclamation-triangle"></i>
+                        You need to create an account first before importing transactions.
+                        <a href="{{ url_for('add_account') }}">Create Account</a>
+                    </div>
+                    {% else %}
+                    <form method="POST" action="{{ url_for('import_csv') }}" enctype="multipart/form-data">
+                        <div class="mb-4">
+                            <label for="file" class="form-label">CSV File *</label>
+                            <input type="file" class="form-control" id="file" name="file" accept=".csv" required>
+                            <div class="form-text">
+                                Expected format: ID_TRANSACTION, DATE, AMOUNT, CATEGORY, DESCRIPTION
+                                (with a header row you may also add PAYEE and TRANSACTION_TYPE, in any order)
+                            </div>
+                        </div>
+
+                        <div class="mb-3">
+                            <label for="account_id" class="form-label">Import to Account *</label>
+                            <select class="form-select" id="account_id" name="account_id" required>
+                                <option value="">Select account...</option>
+                                {% for account in accounts %}
+                                <option value="{{ account.id }}" {% if account.id == last_account_id %}selected{% endif %}>
+                                    {{ account.name }} ({{ account.account_type | capitalize }})
+                                </option>
+                                {% endfor %}
+                            </select>
+                        </div>
+
+                        <div class="mb-3">
+                            <label for="default_category_id" class="form-label">Default Category (optional)</label>
+                            <select class="form-select" id="default_category_id" name="default_category_id">
+                                <option value="">No default - leave uncategorized</option>
+                                {{ category_optgroups(categories, None, ('income', 'expense')) }}
+                            </select>
+                            <div class="form-text">
+                                The importer will try to match categories from the CSV. This is used as fallback.
+                            </div>
+                        </div>
+
+                        <div class="mb-4">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="skip_header" name="skip_header" checked>
+                                <label class="form-check-label" for="skip_header">
+                                    Skip first row (header row)
+                                </label>
+                            </div>
+                        </div>
+
+                        <div class="alert alert-info">
+                            <h6><i class="bi bi-info-circle"></i> Import Notes</h6>
+                            <ul class="mb-0 small">
+                                <li>Supports comma, semicolon, and tab delimiters</li>
+                                <li>Dates: YYYY-MM-DD or DD/MM/YYYY; UTF-8 or Windows-1252 files</li>
+                                <li>European number format supported (1.234,56)</li>
+                                <li>Negative amounts are imported as expenses</li>
+                                <li>Positive amounts are imported as income</li>
+                                <li>Rows with the same ID_TRANSACTION update the earlier import (your categories are kept); rows without one are matched by their content</li>
+                                <li>Categories are auto-matched when possible</li>
+                                <li>Transfer categories (for example, Transferencia interna or Ahorros) are imported as transfer type</li>
+                            </ul>
+                        </div>
+
+                        <div class="d-flex justify-content-between">
+                            <a href="{{ url_for('transactions') }}" class="btn btn-outline-secondary">
+                                <i class="bi bi-arrow-left"></i> Cancel
+                            </a>
+                            <button type="submit" class="btn btn-primary">
+                                <i class="bi bi-cloud-upload"></i> Import Transactions
+                            </button>
+                        </div>
+                    </form>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="card mb-4">
+                <div class="card-header">
+                    <i class="bi bi-file-earmark-text"></i> Expected CSV Format
+                </div>
+                <div class="card-body">
+                    <div class="table-responsive">
+                        <table class="table table-sm small">
+                            <thead>
+                                <tr>
+                                    <th>ID_TRANSACTION</th>
+                                    <th>DATE</th>
+                                    <th>AMOUNT</th>
+                                    <th>CATEGORY</th>
+                                    <th>DESCRIPTION</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td>txn_0001</td>
+                                    <td>2026-01-08</td>
+                                    <td>-45.50</td>
+                                    <td>Groceries</td>
+                                    <td>Supermarket purchase</td>
+                                </tr>
+                                <tr>
+                                    <td>txn_0002</td>
+                                    <td>2026-01-08</td>
+                                    <td>3500.00</td>
+                                    <td>Salary</td>
+                                    <td>Monthly salary</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        {# Backup: exports, restoring one, and the categories and rules files. #}
+        <div class="tab-pane fade {% if tab == 'backup' %}show active{% endif %}" id="backup-pane" role="tabpanel" aria-labelledby="backup-tab" tabindex="0">
+            <div class="card mb-4">
+                <div class="card-header">
+                    <i class="bi bi-cloud-download"></i> Export Data
+                </div>
+                <div class="card-body">
+                    <div class="d-grid gap-2">
+                        <a class="btn btn-outline-primary" href="{{ url_for('export_transactions') }}">
+                            <i class="bi bi-filetype-csv"></i> Export Transactions (CSV)
+                        </a>
+                        <a class="btn btn-outline-primary" href="{{ url_for('export_categories') }}">
+                            <i class="bi bi-tags"></i> Export Categories (CSV)
+                        </a>
+                        <a class="btn btn-outline-primary" href="{{ url_for('export_rules') }}">
+                            <i class="bi bi-funnel"></i> Export Rules (CSV)
+                        </a>
+                        <a class="btn btn-outline-success" href="{{ url_for('export_full_zip') }}">
+                            <i class="bi bi-file-earmark-zip"></i> Export Accounts &amp; Transactions (ZIP + CSV)
+                        </a>
+                        <a class="btn btn-outline-success" href="{{ url_for('export_full_xlsx') }}">
+                            <i class="bi bi-file-earmark-spreadsheet"></i> Export Accounts &amp; Transactions (Excel)
+                        </a>
+                        <a class="btn btn-success" href="{{ url_for('export_database') }}">
+                            <i class="bi bi-database-down"></i> Complete Backup (database file)
+                        </a>
+                    </div>
+                    <div class="form-text mt-2">
+                        The ZIP/Excel exports hold accounts, categories, rules and transactions only.
+                        The database file is the complete backup (investments, budgets, settings too).
+                    </div>
+                </div>
+            </div>
+
+            <div class="card mb-4">
+                <div class="card-header">
+                    <i class="bi bi-arrow-repeat"></i> Restore Full Backup
+                </div>
+                <div class="card-body">
+                    <form method="POST" action="{{ url_for('import_full_package') }}" enctype="multipart/form-data">
+                        <div class="mb-3">
+                            <label class="form-label" for="package_file">Backup File (.zip or .xlsx)</label>
+                            <input type="file" class="form-control" id="package_file" name="package_file" accept=".zip,.xlsx" required>
+                        </div>
+                        <div class="alert alert-info small">
+                            Merge mode: existing records are updated by stable keys where possible and new records are inserted.
+                        </div>
+                        <button type="submit" class="btn btn-success">
+                            <i class="bi bi-arrow-repeat"></i> Restore Backup
+                        </button>
+                    </form>
+                </div>
+            </div>
+
+            <div class="card mb-4">
+                <div class="card-header">
+                    <i class="bi bi-tags"></i> Import Categories &amp; Rules (CSV)
+                </div>
+                <div class="card-body">
+                    <form method="POST" action="{{ url_for('import_categories_csv') }}" enctype="multipart/form-data" class="mb-3">
+                        <label class="form-label" for="categories_file">Categories File</label>
+                        <div class="input-group">
+                            <input type="file" class="form-control" id="categories_file" name="categories_file" accept=".csv" required>
+                            <button type="submit" class="btn btn-outline-primary">
+                                <i class="bi bi-cloud-upload"></i> Import Categories
+                            </button>
+                        </div>
+                    </form>
+                    <form method="POST" action="{{ url_for('import_rules_csv') }}" enctype="multipart/form-data">
+                        <label class="form-label" for="rules_file">Rules File</label>
+                        <div class="input-group">
+                            <input type="file" class="form-control" id="rules_file" name="rules_file" accept=".csv" required>
+                            <button type="submit" class="btn btn-outline-primary">
+                                <i class="bi bi-cloud-upload"></i> Import Rules
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+
         </div>
     </div>
 </div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    // Keep the open tab in the address, so reloading the page stays on it.
+    (function () {
+        var page = {{ url_for('import_page') | tojson }};
+        document.querySelectorAll('#import-tabs [data-bs-toggle="tab"]').forEach(function (button) {
+            button.addEventListener('shown.bs.tab', function () {
+                history.replaceState(null, '', page + '?tab=' + button.dataset.tab);
+            });
+        });
+        // An import waiting for confirmation is what to look at.
+        var preview = document.querySelector('.import-preview');
+        if (preview) { preview.scrollIntoView(); }
+    })();
+</script>
 {% endblock %}

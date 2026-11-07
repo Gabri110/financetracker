@@ -16,7 +16,7 @@
 - Añadir inversiones desde un fichero (Trade Republic CSV + Mintos xlsx).
 - Importador de Mintos: el extracto se agrega en el holding "Mintos Lending"
   (depósitos = base de coste, valor total → evolución que registra la ganancia).
-  Idempotente al reimportar. Ruta `/import/mintos`.
+  Idempotente al reimportar. En la página Import (`/import`).
 - Importador de Edenred: soporta el segundo formato de exportación ("Sheet1")
   además del de "Movimientos"; el formato antiguo rellena el histórico previo sin
   duplicar el periodo que ya cubre el formato con comercios. Separa el gasto
