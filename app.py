@@ -322,9 +322,12 @@ REVOLUT_CREDIT_REPAYMENT_TEXT = 'Revolut credit card repayment'
 # the pocket with no other leg. It is return, not money put in: it only moves the
 # holding's value (the pocket's balance on that row).
 REVOLUT_FUND_RETURN_PREFIXES = ('Interest earned',)
-# Money coming back to the credit card that is no repayment: booked in the card's
-# account as a transfer (an internal transfer), neither income nor less spending.
-REVOLUT_CARD_REFUND_TYPES = ('CARD_REFUND', 'REFUND')
+# A refund is booked as income carrying the category of the purchase it reverses,
+# so the two cancel in that category's spending (refunded_purchase_category). Revolut
+# names the purchase in the refund's description ("Refund from <the purchase's>").
+REVOLUT_REFUND_TYPES = ('CARD_REFUND', 'REFUND')
+REVOLUT_REFUND_PREFIX = 'Refund from '
+REFUND_PURCHASE_WINDOW_DAYS = 120
 # Moves between a savings pocket and Revolut's internal wallet that buys and sells
 # the fund's units ("Savings vault topup prefunding wallet" / "... withdrawal from
 # prefunding wallet"): the fund's own side of a move whose pocket legs are already
@@ -4863,12 +4866,45 @@ def parse_bank_export_date(value):
     return ''
 
 
+def revolut_refund_of(row):
+    """For a Revolut refund row, the description of the purchase it reverses (its own
+    description without "Refund from "; a fee refund repeats the purchase's). None
+    for any other row."""
+    amount = (row.get('amountWithCharges') or '').strip() or (row.get('amount') or '').strip() or '0'
+    if (row.get('type') or '').strip().upper() not in REVOLUT_REFUND_TYPES or amount.startswith('-'):
+        return None
+    description = (row.get('description') or '').strip()
+    return description[len(REVOLUT_REFUND_PREFIX):].strip() if description.startswith(REVOLUT_REFUND_PREFIX) else description
+
+
+def refunded_purchase_category(db, user_id, account_id, refund_of, payee, amount, date):
+    """The category of the purchase a refund reverses: an expense of the same account
+    up to REFUND_PURCHASE_WINDOW_DAYS before it (or a few days after: a fee can come
+    back before its withdrawal settles), of at least its amount, whose description
+    is the one the refund names, or else of the same payee; the purchases of exactly
+    its amount first. None unless they all carry one category."""
+    purchases = db.execute(
+        """SELECT category_id, description, payee, amount FROM transactions
+           WHERE user_id = ? AND account_id = ? AND transaction_type = 'expense' AND category_id IS NOT NULL
+             AND amount >= ? - 0.005 AND julianday(substr(?, 1, 10)) - julianday(substr(date, 1, 10)) BETWEEN ? AND ?""",
+        (user_id, account_id, float(amount), date, -OWN_TRANSFER_WINDOW_DAYS, REFUND_PURCHASE_WINDOW_DAYS),
+    ).fetchall()
+    named = (refund_of or '').strip().lower()
+    payee = (payee or '').strip().lower()
+    pool = [row for row in purchases if named and (row['description'] or '').strip().lower() == named] \
+        or [row for row in purchases if payee and (row['payee'] or '').strip().lower() == payee]
+    pool = [row for row in pool if abs(row['amount'] - float(amount)) < 0.005] or pool
+    categories = {row['category_id'] for row in pool}
+    return categories.pop() if len(categories) == 1 else None
+
+
 def revolut_card_row(row, leg_id):
     """A completed row of Revolut's credit card pocket as a row of the card's own
-    account: a purchase, cash withdrawal or fee is an expense, and a refund
-    (REVOLUT_CARD_REFUND_TYPES) or a repayment (the pocket's leg of the TRANSFER
-    from the current account) a transfer in. `balance` is what the card owes after
-    it (negative). None when the row has no date or amount."""
+    account: a purchase, cash withdrawal or fee is an expense, a refund income
+    (`refund_of` names its purchase, whose category it takes), and a repayment (the
+    pocket's leg of the TRANSFER from the current account) a transfer in. `balance`
+    is what the card owes after it (negative). None when the row has no date or
+    amount."""
     date = (
         parse_bank_export_date(row.get('completedDate'))
         or parse_bank_export_date(row.get('startedDate'))
@@ -4883,26 +4919,26 @@ def revolut_card_row(row, leg_id):
         return None
     if not date or not amount:
         return None
-    row_type = (row.get('type') or '').strip().upper()
-    repayment = row_type == 'TRANSFER'
-    refund = row_type in REVOLUT_CARD_REFUND_TYPES and amount > 0
+    repayment = (row.get('type') or '').strip().upper() == 'TRANSFER'
     description = (row.get('description') or '').strip()
-    return {
+    card_row = {
         'id_transaction': f'rev_{leg_id}',
         'legacy_id': None,
         'date': date,
         'datetime': (row.get('completedDate') or row.get('startedDate') or '').strip(),
         'amount': amount,
-        'transaction_type': 'transfer' if repayment or refund else 'income' if amount > 0 else 'expense',
+        'transaction_type': 'transfer' if repayment else 'income' if amount > 0 else 'expense',
         'currency': normalize_currency(row.get('currency')),
-        # A transfer takes the internal-transfer category (upsert_bank_transactions).
-        'category_text': '' if repayment or refund
+        'category_text': '' if repayment
         else (row.get('category') or '').strip() or (row.get('merchant_category') or '').strip(),
         'description': REVOLUT_CREDIT_REPAYMENT_TEXT if repayment else description,
         'payee': 'Revolut' if repayment else (row.get('merchant_name') or '').strip(),
         'card_repayment': repayment,
         'balance': balance,
     }
+    if not repayment and revolut_refund_of(row) is not None:
+        card_row['refund_of'] = revolut_refund_of(row)
+    return card_row
 
 
 def parse_revolut_csv(csv_text):
@@ -5085,6 +5121,8 @@ def parse_revolut_csv(csv_text):
             'payee': (row.get('merchant_name') or '').strip(),
             'fund_pocket': fund_pocket,
         })
+        if transaction_type == 'income' and revolut_refund_of(row) is not None:
+            rows[-1]['refund_of'] = revolut_refund_of(row)
 
     return {'rows': rows, 'investment_rows': investment_rows, 'skipped': dict(skipped), 'pockets': pockets,
             'card_rows': card_rows}
@@ -6160,10 +6198,13 @@ def categorize_bank_feed_from_wallet(db, user_id, wallet_rows):
     expenses the category the wallet export implies for the same movement: same
     currency and signed amount within OWN_TRANSFER_WINDOW_DAYS, one for one, a shared
     name word first, then the nearest day. Only a category of the row's own type is
-    set. Returns how many rows got one."""
+    set, except for a refund (the wallet row's `refund_of`): income that takes the
+    category of the purchase it reverses, or else the wallet's. Returns how many
+    rows got one."""
     signed = "CASE t.transaction_type WHEN 'income' THEN t.amount ELSE -t.amount END"
     bank_rows = db.execute(
-        f'''SELECT t.id, t.date, {signed} AS amount, t.transaction_type, t.description, t.payee, a.currency
+        f'''SELECT t.id, t.date, {signed} AS amount, t.transaction_type, t.description, t.payee, a.currency,
+                   t.account_id
             FROM transactions t JOIN accounts a ON a.id = t.account_id
             WHERE t.user_id = ? AND t.category_id IS NULL AND t.transaction_type IN ('income', 'expense')
               AND t.id_transaction LIKE 'rvb\\_%' ESCAPE '\\' ''',
@@ -6190,6 +6231,7 @@ def categorize_bank_feed_from_wallet(db, user_id, wallet_rows):
     categories_by_id = {cat['id']: cat for cat in categories}
     rules = load_category_rules(db, user_id)
     types = {bank['id']: bank['transaction_type'] for bank in bank_rows}
+    bank_by_id = {bank['id']: bank for bank in bank_rows}
     used_bank, used_wallet = set(), set()
     categorized = 0
     for _, _, bank_id, index in sorted(pairs):
@@ -6203,7 +6245,14 @@ def categorize_bank_feed_from_wallet(db, user_id, wallet_rows):
             amount=wallet['amount'],
         )
         category = categories_by_id.get(category_id)
-        if category and category['category_type'] == types[bank_id]:
+        refund = wallet.get('refund_of') is not None and types[bank_id] == 'income'
+        if refund:
+            bank = bank_by_id[bank_id]
+            category_id = refunded_purchase_category(
+                db, user_id, bank['account_id'], wallet['refund_of'], wallet['payee'], bank['amount'], bank['date'],
+            ) or (category_id if category and category['category_type'] == 'expense' else None)
+            category = categories_by_id.get(category_id)
+        if category and (refund or category['category_type'] == types[bank_id]):
             db.execute('UPDATE transactions SET category_id = ? WHERE id = ? AND user_id = ?',
                        (category_id, bank_id, user_id))
             categorized += 1
@@ -6544,6 +6593,7 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
     counts = {'inserted': 0, 'updated': 0, 'migrated': 0}
     errors = []
     inserted_ids = []
+    new_refunds = []
 
     for row in prepared_rows:
         try:
@@ -6596,8 +6646,19 @@ def upsert_bank_transactions(db, user_id, prepared_rows):
                     'SELECT id FROM transactions WHERE user_id = ? AND id_transaction = ? ORDER BY id DESC LIMIT 1',
                     (user_id, row['id_transaction']),
                 ).fetchone()['id'])
+                if transaction_type == 'income' and row.get('refund_of') is not None:
+                    new_refunds.append((inserted_ids[-1], row))
         except Exception as exc:
             errors.append(f"{row.get('id_transaction', '?')}: {exc}")
+
+    # A new refund takes the category of the purchase it reverses, which may only
+    # have come in with this same import; a re-import leaves a refund's category alone.
+    for transaction_id, row in new_refunds:
+        category_id = refunded_purchase_category(
+            db, user_id, row['account_id'], row['refund_of'], row['payee'], row['amount'], row['date'])
+        if category_id:
+            db.execute('UPDATE transactions SET category_id = ? WHERE id = ? AND user_id = ?',
+                       (category_id, transaction_id, user_id))
 
     # A transfer between own accounts that one bank books as income or expense.
     pair_own_transfers(db, user_id, inserted_ids, internal_transfer_id)

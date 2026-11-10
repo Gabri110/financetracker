@@ -66,9 +66,9 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
   request as cURL and paste it under "Paste a cURL instead". One cURL fetches the same pockets.
   The credit card's purchases are fetched on every sync. To book them, create an account for the
   card (type Credit Card) and pick it as "Credit card account" for Revolut on the Import page:
-  its purchases and withdrawals are then booked there as spending, its refunds as internal
-  transfers, and its repayments become transfers from the current account, including the ones
-  booked as spending until then. Without
+  its purchases and withdrawals are then booked there as spending, each refund against the
+  purchase it reverses (as income in that purchase's category), and its repayments become
+  transfers from the current account, including the ones booked as spending until then. Without
   a card account, each repayment stays the card's spending.
 - **Trade Republic** — uses the unofficial [pytr](https://github.com/pytr-org/pytr). Once, in a
   terminal in the checkout: `uv run pytr login --v2 --store_credentials` (phone + PIN are stored by

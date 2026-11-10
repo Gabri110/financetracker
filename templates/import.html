@@ -165,8 +165,9 @@
                             </select>
                             <div class="form-text">
                                 With an account of its own, the card's purchases and withdrawals are booked there as
-                                spending (the Sync page fetches them), its refunds as internal transfers, and its repayments
-                                become transfers from the current account, including the ones already booked as spending.
+                                spending (the Sync page fetches them), each refund against the purchase it reverses, and
+                                its repayments become transfers from the current account, including the ones already
+                                booked as spending.
                             </div>
                             <label class="form-label mt-2" for="credit_from_{{ source_key }}">Book the card from date (optional)</label>
                             <input type="date" class="form-control" id="credit_from_{{ source_key }}" name="credit_from_date"

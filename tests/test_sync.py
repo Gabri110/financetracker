@@ -2012,33 +2012,119 @@ def test_revolut_card_account_must_be_its_own_and_shows_on_the_import_page(clien
     assert page.count('name="credit_account_id"') == 1
 
 
-def test_a_revolut_card_refund_is_an_internal_transfer(db, user_id):
-    # A refund to the card is neither income nor a repayment: an unlinked transfer in
-    # the card's account, never paired with spending of the same amount elsewhere.
+def add_category(db, user_id, name, category_type='expense'):
+    category_id = db.execute('INSERT INTO categories (user_id, name, category_type) VALUES (?, ?, ?)',
+                             (user_id, name, category_type)).lastrowid
+    db.commit()
+    return category_id
+
+
+def categories_of(db):
+    return {row['id_transaction']: (row['transaction_type'], row['name']) for row in db.execute(
+        """SELECT t.id_transaction, t.transaction_type, c.name FROM transactions t
+           LEFT JOIN categories c ON c.id = t.category_id""")}
+
+
+def test_a_revolut_card_refund_counts_against_the_purchase_it_reverses(db, user_id):
+    # A refund is income in its purchase's category, so the two cancel there: the
+    # purchase it names first, else one of the same merchant; never a repayment.
+    home = add_category(db, user_id, 'Home')
+    add_category(db, user_id, 'Shopping')
     text, _ = sync_connectors.revolut_transactions_to_csv([
-        revolut_tx('p1', -2000, 3, account=CARD, balance=-2000, merchant={'name': 'Shop'}, category='shopping'),
-        revolut_tx('back', 2000, 4, account=CARD, balance=0, type='CARD_REFUND', merchant={'name': 'Shop'},
+        revolut_tx('cash', -15600, 3, account=CARD, balance=-15600, type='ATM', description='Cash at 9000'),
+        revolut_tx('cash-back', 15600, 3, account=CARD, balance=0, type='CARD_REFUND',
+                   description='Refund from Cash at 9000', merchant={'name': 'ATM Bank'}),
+        revolut_tx('p1', -2000, 4, account=CARD, balance=-2000, description='Shop* 111', merchant={'name': 'Shop'},
                    category='shopping'),
-        revolut_tx('fee-back', 80, 5, account=CARD, balance=80, type='REFUND', description='Fee refund'),
-        revolut_tx('other', -2000, 4, account={'id': 'cur', 'type': 'CURRENT'}, merchant={'name': 'Elsewhere'}),
+        revolut_tx('part', 500, 9, account=CARD, balance=-1500, type='CARD_REFUND', description='Refund from Shop* 999',
+                   merchant={'name': 'Shop'}, category='shopping'),
+        revolut_tx('fee', -80, 10, account=CARD, balance=-1580, type='ATM', description='Cash at 7000'),
+        revolut_tx('fee-back', 80, 9, account=CARD, balance=-1500, type='REFUND', description='Cash at 7000'),
+        revolut_tx('lone', 300, 12, account=CARD, balance=-1200, type='CARD_REFUND', description='Refund from Nowhere'),
     ], {})
     write_source_file('revolut', '2026_03_29_sync.csv', text)
     cash_id, card_id, settings = card_settings(db, user_id)
-    db.execute("INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Transferencia interna', 'transfer')",
-               (user_id,))
+    # The purchases were put in categories by hand before their refunds came in.
+    import_with_settings(db, user_id, 'revolut', {**settings, 'credit_from_date': '2026-03-20'})
+    card_only = {**settings, 'credit_from_date': None}
+    text_purchases, _ = sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('cash', -15600, 3, account=CARD, balance=-15600, type='ATM', description='Cash at 9000'),
+        revolut_tx('p1', -2000, 4, account=CARD, balance=-2000, description='Shop* 111', merchant={'name': 'Shop'},
+                   category='shopping'),
+        revolut_tx('fee', -80, 10, account=CARD, balance=-1580, type='ATM', description='Cash at 7000'),
+    ], {})
+    write_source_file('revolut', '2026_03_29_sync.csv', text_purchases)
+    import_with_settings(db, user_id, 'revolut', dict(card_only))
+    db.execute("UPDATE transactions SET category_id = ? WHERE id_transaction IN ('rev_cash', 'rev_p1', 'rev_fee')", (home,))
     db.commit()
 
-    result = import_with_settings(db, user_id, 'revolut', dict(settings))
+    write_source_file('revolut', '2026_03_29_sync.csv', text)
+    result = import_with_settings(db, user_id, 'revolut', dict(card_only))
 
-    assert result['card_repayments_linked'] == 0
-    assert transaction_rows(db) == [
-        ('rev_back', card_id, 'transfer', 20.0),
-        ('rev_fee-back', card_id, 'transfer', 0.8),
-        ('rev_other', cash_id, 'expense', 20.0),
-        ('rev_p1', card_id, 'expense', 20.0),
+    assert (result['imported'], result['card_repayments_linked']) == (4, 0)
+    booked = categories_of(db)
+    assert booked['rev_cash-back'] == ('income', 'Home')   # the purchase it names
+    assert booked['rev_part'] == ('income', 'Home')        # none named like it: the same merchant's
+    assert booked['rev_fee-back'] == ('income', 'Home')    # a fee back a day early, under the purchase's description
+    assert booked['rev_lone'] == ('income', None)          # no purchase to count against
+    assert peers(db)['rev_cash-back'] is None
+    assert ft.get_account_current_balance(db, user_id, card_id) == pytest.approx(-12.0)
+
+    # A category changed by hand afterwards survives the next import.
+    db.execute("""UPDATE transactions SET category_id = (SELECT id FROM categories WHERE name = 'Shopping')
+                  WHERE id_transaction = 'rev_part'""")
+    db.commit()
+    import_with_settings(db, user_id, 'revolut', dict(card_only))
+    assert categories_of(db)['rev_part'] == ('income', 'Shopping')
+
+
+def test_a_revolut_refund_between_purchases_of_several_categories_keeps_revolut_s_label(db, user_id):
+    home = add_category(db, user_id, 'Home')
+    add_category(db, user_id, 'Shopping')
+    current = {'id': 'cur', 'type': 'CURRENT'}
+    purchases = [
+        revolut_tx('a1', -4000, 2, account=current, description='Store* AAA', merchant={'name': 'Store'}, category='shopping'),
+        revolut_tx('a2', -6000, 3, account=current, description='Store* BBB', merchant={'name': 'Store'}, category='shopping'),
     ]
-    assert peers(db)['rev_back'] is None and peers(db)['rev_other'] is None
-    assert [row[0] for row in db.execute(
-        """SELECT c.name FROM transactions t JOIN categories c ON c.id = t.category_id
-           WHERE t.id_transaction IN ('rev_back', 'rev_fee-back')""")] == ['Transferencia interna'] * 2
-    assert ft.get_account_current_balance(db, user_id, card_id) == pytest.approx(0.8)
+    refund = revolut_tx('back', 1000, 8, account=current, type='CARD_REFUND', description='Refund from Store* ZZZ',
+                        merchant={'name': 'Store'}, category='shopping')
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    settings = {'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR']}
+    write_source_file('revolut', '2026_03_05_sync.csv', sync_connectors.revolut_transactions_to_csv(purchases, {})[0])
+    import_with_settings(db, user_id, 'revolut', dict(settings))
+    db.execute("UPDATE transactions SET category_id = ? WHERE id_transaction = 'rev_a2'", (home,))
+    db.commit()
+
+    write_source_file('revolut', '2026_03_09_sync.csv',
+                      sync_connectors.revolut_transactions_to_csv(purchases + [refund], {})[0])
+    import_with_settings(db, user_id, 'revolut', dict(settings))
+
+    # Shopping and Home are both possible: the refund stays where Revolut's label puts it.
+    assert categories_of(db)['rev_back'] == ('income', 'Shopping')
+
+
+def test_a_revolut_refund_in_the_bank_feed_takes_its_purchase_s_category(db, user_id):
+    home = add_category(db, user_id, 'Home')
+    add_category(db, user_id, 'Shopping')
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    save_setting(db, user_id, 'enable_banking.revolut_bank', CONSENT)
+    save_setting(db, user_id, 'bank_import.revolut_bank',
+                 {'currency_accounts': {f'{IBAN_A} EUR': cash_id}, 'from_date': '2026-03-01'})
+    # The bank feed booked the purchase (since put in Home by hand) and its refund, uncategorised.
+    db.execute(
+        """INSERT INTO transactions (user_id, account_id, category_id, transaction_type, amount, description, payee, date, id_transaction)
+           VALUES (?, ?, ?, 'expense', 79.99, 'Store* AAA', 'Store', '2026-03-05', 'rvb_buy'),
+                  (?, ?, NULL, 'income', 79.99, 'Store', '', '2026-03-12', 'rvb_back')""",
+        (user_id, cash_id, home, user_id, cash_id))
+    db.commit()
+    current = {'id': 'cur', 'type': 'CURRENT'}
+    write_source_file('revolut', '2026_03_13_sync.csv', sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('w-back', 7999, 12, account=current, type='CARD_REFUND', description='Refund from Store* AAA',
+                   merchant={'name': 'Store'}, category='shopping'),
+    ], {})[0])
+
+    result = import_with_settings(db, user_id, 'revolut', {'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR']})
+
+    assert result['bank_feed_categorized'] == 1
+    assert categories_of(db)['rvb_back'] == ('income', 'Home')
+    assert 'rev_w-back' not in categories_of(db)  # the wallet's own row is the bank feed's

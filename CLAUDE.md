@@ -106,12 +106,17 @@ folders) on the `/data` volume.
   leg is booked as an expense (`REVOLUT_CREDIT_REPAYMENT_TEXT`) and the card rows are skipped.
   With `credit_account_id` set on the Import page (optionally from `credit_from_date`), the
   card pocket's rows (`parse_revolut_csv`'s `card_rows`: purchases and withdrawals as expenses,
-  refunds as unlinked internal transfers, `REVOLUT_CARD_REFUND_TYPES`) are booked in that account,
-  and each repayment is a transfer:
+  refunds as income) are booked in that account, and each repayment is a transfer:
   `link_revolut_card_repayments` links the card leg to the row that paid it (the wallet's
   `rev_` leg or the bank feed's `rvb_` row of that amount within 3 days) and retypes it, also
   for repayments booked as spending before. The account's balance is checked against the
   pocket's running balance on every import.
+  A Revolut refund (`REVOLUT_REFUND_TYPES`, `refund_of`) is income carrying the category of the
+  purchase it reverses, so both cancel in that category's spending: `refunded_purchase_category`
+  (the expense its description names after "Refund from ", else one of the same payee, up to
+  `REFUND_PURCHASE_WINDOW_DAYS` before, exact amount first, only when one category results) sets
+  it on a newly imported refund, and `categorize_bank_feed_from_wallet` does the same for the
+  bank feed's row. A re-import never changes a refund's category.
   With "create investments" on, the money-market fund pocket (`SAVINGS_EXTERNAL`) goes to a
   Money Market Fund holding instead (see Investments). The USD/GBP funds aren't in the wallet
   feed: each sync fetches them on their own (`internalPocketId`, see Bank import & Sync). The USD
