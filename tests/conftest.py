@@ -7,6 +7,7 @@ os.environ.setdefault('SECRET_KEY', 'test-secret-key-for-pytest-only')
 import pytest
 
 import app as ft
+import sync_connectors
 
 # Fixed ECB-style rates (X -> EUR) so tests never hit the network.
 TEST_RATES_TO_EUR = {'EUR': 1.0, 'USD': 0.9, 'GBP': 1.2, 'CHF': 1.05}
@@ -16,6 +17,10 @@ def fake_fetch_rates(base_currency):
     base = ft.normalize_currency(base_currency)
     base_vs_eur = TEST_RATES_TO_EUR[base]
     return {code: rate / base_vs_eur for code, rate in TEST_RATES_TO_EUR.items()}
+
+
+def refuse_login_window(*args, **kwargs):
+    raise AssertionError('a test opened the Revolut login window')
 
 
 @pytest.fixture
@@ -31,6 +36,11 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(ft, 'fetch_ecb_rates_for_base', fake_fetch_rates)
     monkeypatch.setattr(ft, '_last_rate_sync_attempt', {})
     monkeypatch.setattr(ft, 'LOGIN_FAILURES', {})
+    # No test asks Revolut for its wallet or categories, or opens a login window:
+    # they answer nothing here, and the tests that need an answer replace them.
+    monkeypatch.setattr(sync_connectors, 'fetch_revolut_wallet', lambda session: None)
+    monkeypatch.setattr(sync_connectors, 'fetch_revolut_custom_categories', lambda session: {})
+    monkeypatch.setattr(sync_connectors, 'capture_revolut_session', refuse_login_window)
 
     flask_app = ft.app
     flask_app.config.update(TESTING=True, DATABASE=str(tmp_path / 'test.db'))

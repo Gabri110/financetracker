@@ -151,6 +151,33 @@
                         </div>
                         {% endif %}
 
+                        {% if source.credit_card %}
+                        <div class="mb-3">
+                            <label class="form-label" for="credit_account_{{ source_key }}">Credit card account (optional)</label>
+                            <select class="form-select" id="credit_account_{{ source_key }}" name="credit_account_id">
+                                <option value="">None: book each repayment as the card's spending</option>
+                                {% for account in accounts %}
+                                <option value="{{ account.id }}"
+                                        {% if settings.credit_account_id|string == account.id|string %}selected{% endif %}>
+                                    {{ account.name }} ({{ account.currency }})
+                                </option>
+                                {% endfor %}
+                            </select>
+                            <div class="form-text">
+                                With an account of its own, the card's purchases and withdrawals are booked there as
+                                spending (the Sync page fetches them), its refunds as internal transfers, and its repayments
+                                become transfers from the current account, including the ones already booked as spending.
+                            </div>
+                            <label class="form-label mt-2" for="credit_from_{{ source_key }}">Book the card from date (optional)</label>
+                            <input type="date" class="form-control" id="credit_from_{{ source_key }}" name="credit_from_date"
+                                   value="{{ settings.credit_from_date or '' }}">
+                            <div class="form-text">
+                                Empty books the card's whole history. With a date, earlier repayments stay spending and the
+                                account opens with what the card owed then.
+                            </div>
+                        </div>
+                        {% endif %}
+
                         <div class="mb-3">
                             <label class="form-label">Only import from date (optional)</label>
                             <input type="date" class="form-control" name="from_date" value="{{ settings.from_date or '' }}">
@@ -253,6 +280,20 @@
                         {% endif %}
                         {% if preview.investment_plan.fund_rows_moved %}
                         {{ preview.investment_plan.fund_rows_moved }} fund-pocket rows go to the holdings instead of the cash account.
+                        {% endif %}
+                    </div>
+                    {% endif %}
+
+                    {% if preview.card_plan %}
+                    <div class="alert alert-info small">
+                        <strong>Credit card → {{ preview.card_plan.account_name }}:</strong>
+                        {{ preview.card_plan.count }} rows, {{ preview.card_plan.repayments }} of them repayments
+                        (transfers from the current account).
+                        {% if preview.card_plan.opening %}
+                        The account opens at {{ format_currency(preview.card_plan.opening, preview.card_plan.currency) }}.
+                        {% endif %}
+                        {% if preview.card_plan.balance is not none %}
+                        Revolut says the card stands at {{ format_currency(preview.card_plan.balance, preview.card_plan.currency) }}.
                         {% endif %}
                     </div>
                     {% endif %}

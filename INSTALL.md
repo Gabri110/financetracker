@@ -52,8 +52,24 @@ The Sync page fetches data per source, writes it to `DATA_DIR/raw/<source>/` and
 the settings saved by your last manual import on **Import** (do one manual import per
 source first, to map its accounts). Back up `finance.db` before the first sync.
 
-- **Revolut** — no setup. Each time: log in at app.revolut.com, DevTools → Network, "See all"
-  transactions, copy the `transactions/last` request as cURL and paste it on the Sync page.
+- **Revolut** — no setup. Click **Log in and sync**: a browser window opens at app.revolut.com
+  (the first installed of Chrome, Brave, Edge or Chromium; `REVOLUT_BROWSER_PATH` picks another,
+  and without any `uv run playwright install chromium` downloads one). Log in there and approve
+  it on your phone; the app reads the session from the page's own requests, fetches the wallet,
+  every Flexible Cash Funds pocket (EUR, USD, GBP) and the credit card pocket into one file, and
+  closes the window. If nothing happens a few seconds after logging in, click "See all" under the
+  transactions. The page keeps loading meanwhile, for up to 4 minutes, so run the app with
+  `uv run python app.py` (gunicorn's 30 s worker timeout would cut it short). Custom categories
+  are named from Revolut's own list; names typed on the Sync page win.
+  Without Playwright (the Docker image), or if Revolut refuses the window: log in at
+  app.revolut.com, DevTools → Network, "See all" transactions, copy the `transactions/last`
+  request as cURL and paste it under "Paste a cURL instead". One cURL fetches the same pockets.
+  The credit card's purchases are fetched on every sync. To book them, create an account for the
+  card (type Credit Card) and pick it as "Credit card account" for Revolut on the Import page:
+  its purchases and withdrawals are then booked there as spending, its refunds as internal
+  transfers, and its repayments become transfers from the current account, including the ones
+  booked as spending until then. Without
+  a card account, each repayment stays the card's spending.
 - **Trade Republic** — uses the unofficial [pytr](https://github.com/pytr-org/pytr). Once, in a
   terminal in the checkout: `uv run pytr login --v2 --store_credentials` (phone + PIN are stored by
   pytr in `~/.pytr`, not by this app). When the session expires, click "Log in" on the Sync page
@@ -80,7 +96,7 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
 - **Revolut (bank feed)** — Revolut's current accounts through Enable Banking, set up like
   Bankinter/ING (link your Revolut accounts in the Control Panel too), so they sync unattended.
   Its first import starts on the wallet sync's newest day (its "from date"); from then on the
-  pasted cURL only adds the money-market fund pockets (their movements and values). Transfers to
+  wallet sync only adds the money-market fund pockets (their movements and values). Transfers to
   and from the fund in the bank feed become fund deposits/withdrawals at once; when the wallet
   sync later brings the same move from the pocket, it isn't booked twice.
 - **Edenred, Mintos** — no API: upload the export on the Sync page.
@@ -90,9 +106,12 @@ source first, to map its accounts). Back up `finance.db` before the first sync.
 Your transactions and balances are private, but they don't let anyone into your accounts. These
 do, so treat them like passwords:
 
-- **The Revolut cURL** carries your web session cookie. The app uses it for one fetch and never
-  stores it. Log out at app.revolut.com after syncing so that session ends, and never paste the
-  cURL anywhere else (a chat, an issue, a note).
+- **The Revolut session** (from the login window, or a pasted cURL) is used for one sync and
+  never stored. The login window has its own browser profile in `instance/revolut_browser/`
+  (owner-only, gitignored); its cookies are all cleared before it closes, so no session stays on
+  disk. Delete the folder to remove the profile. A cURL carries your web session cookie: log out
+  at app.revolut.com after syncing so that session ends, and never paste the cURL anywhere else
+  (a chat, an issue, a note).
 - **`~/.pytr/`** is where pytr keeps your Trade Republic phone number, PIN and session cookies
   (owner-only files). A new web login still needs the push you approve in the app. Delete the
   folder to remove them.

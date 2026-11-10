@@ -12,7 +12,9 @@ import calendar
 import csv
 import io
 import json
+import os
 import re
+import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -88,12 +90,26 @@ def month_end_epochs_ms(start, end):
 
 
 # ---------------------------------------------------------------------------
-# Revolut: replays the request the web app (app.revolut.com) makes, using the
-# session from a "Copy as cURL" of the transactions/last request. Ported from
-# the RevolVer script. The cURL is used for one fetch and never stored.
+# Revolut: replays the requests the web app (app.revolut.com) makes, with the
+# session of a login in a browser window the Sync page opens
+# (capture_revolut_session) or of a pasted "Copy as cURL" (parse_revolut_curl).
+# Ported from the RevolVer script. The session is used for one sync and never
+# stored. One session reads the whole wallet and every pocket fetched on its
+# own (internalPocketId): the USD/GBP fund pockets and the credit card.
 # ---------------------------------------------------------------------------
 
+REVOLUT_HOST = 'app.revolut.com'
 REVOLUT_TRANSACTIONS_URL = 'https://app.revolut.com/api/retail/user/current/transactions/last'
+# Not confirmed against the live web app (known from the old mobile API): a sync
+# never depends on it, see fetch_revolut_wallet.
+REVOLUT_WALLET_URL = 'https://app.revolut.com/api/retail/user/current/wallet'
+# Asked for by the web app itself; the shape of its answer is not confirmed
+# either (fetch_revolut_custom_categories reads the likely one or nothing).
+REVOLUT_CUSTOM_CATEGORIES_URL = 'https://app.revolut.com/api/retail/transaction-categories/custom'
+REVOLUT_PAGE_SIZE = 500
+# Pages asked for within one month before giving up on it (500 rows each).
+REVOLUT_MAX_PAGES_PER_MONTH = 40
+REVOLUT_SESSION_EXPIRED = 'The Revolut session expired. Log in again (or copy a fresh cURL) and sync right away.'
 REVOLUT_CSV_FIELDS = [
     'id', 'legId', 'type', 'state', 'startedDate', 'updatedDate', 'completedDate', 'createdDate',
     'currency', 'amount', 'fee', 'balance', 'amountWithCharges', 'description', 'reason', 'tag',
@@ -117,7 +133,7 @@ def parse_revolut_curl(curl_text):
     text = text.replace('\\\n', ' ').replace('\n', ' ')
 
     url_match = re.search(r"curl\s+(?:--url\s+)?['\"]([^'\"]+)", text)
-    if not url_match or urlparse(url_match.group(1)).hostname != 'app.revolut.com':
+    if not url_match or urlparse(url_match.group(1)).hostname != REVOLUT_HOST:
         raise SyncError('That is not a cURL of an app.revolut.com request.')
     query = parse_qs(urlparse(url_match.group(1)).query)
 
@@ -144,44 +160,313 @@ def parse_revolut_curl(curl_text):
     return session
 
 
-def fetch_revolut_transactions(session, since):
-    """All transactions from the month of `since` (a date) until now, deduped by legId."""
+def revolut_request(session, url, params=None):
+    """JSON answer of a GET to Revolut's web API with the session's headers. An
+    expired session raises a SyncError whose action is 'login'."""
     headers = dict(session['headers'])
     headers['cookie'] = session['cookie']
     headers['x-device-id'] = session['device_id']
-    params = {'count': 500}
+    try:
+        response = requests.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=HTTP_TIMEOUT,
+            allow_redirects=False,
+            stream=True,
+        )
+    except requests.RequestException as exc:
+        # Only the error type: requests messages can quote header values
+        # (the session cookie), and flash messages live in the cookie.
+        raise SyncError(f'Revolut request failed ({type(exc).__name__}).')
+    if response.status_code == 401:
+        raise SyncError(REVOLUT_SESSION_EXPIRED, action='login')
+    payload = read_json_response(response, 'Revolut')
+    if isinstance(payload, dict) and payload.get('code') == 9039:
+        raise SyncError(REVOLUT_SESSION_EXPIRED, action='login')
+    return payload
+
+
+def fetch_revolut_transactions(session, since):
+    """All transactions from `since` (a date) until now, deduped by legId: of the
+    whole wallet (session['wallet_id']) or else of one pocket (session['pocket_id']).
+    Each month is asked for from its end backwards, a page of REVOLUT_PAGE_SIZE at a
+    time. Revolut answers with the newest rows up to a moment however old they are
+    (a quiet pocket's go back years): rows from before `since` are dropped, so a
+    sync never brings history from before what was asked for."""
+    params = {'count': REVOLUT_PAGE_SIZE}
     if session['wallet_id']:
         params['walletId'] = session['wallet_id']
     else:
         params['internalPocketId'] = session['pocket_id']
 
     by_leg = {}
-    for epoch in month_end_epochs_ms(since, date.today()):
+    for month_end in month_end_epochs_ms(since, date.today()):
+        month_start = int(datetime.fromtimestamp(month_end / 1000).replace(
+            day=1, hour=0, minute=0, second=0).timestamp()) * 1000
+        to = month_end
+        for _ in range(REVOLUT_MAX_PAGES_PER_MONTH):
+            payload = revolut_request(session, REVOLUT_TRANSACTIONS_URL, {**params, 'to': to})
+            if not isinstance(payload, list):
+                message = payload.get('message') if isinstance(payload, dict) else None
+                raise SyncError(f"Revolut returned an error: {message or payload}")
+            for transaction in payload:
+                leg_id = transaction.get('legId') or transaction.get('id')
+                if leg_id:
+                    by_leg[leg_id] = transaction
+            if len(payload) < REVOLUT_PAGE_SIZE:
+                break
+            # A full page: the month has more. Ask again up to its oldest row
+            # (the rows of that same millisecond come back and are deduped).
+            oldest = min((t.get('startedDate') or t.get('createdDate') or 0 for t in payload), default=0)
+            if not oldest or oldest >= to or oldest <= month_start:
+                break
+            to = oldest
+    since_ms = int(datetime(since.year, since.month, since.day).timestamp()) * 1000
+    return [
+        transaction for transaction in by_leg.values()
+        if (transaction.get('completedDate') or transaction.get('startedDate')
+            or transaction.get('createdDate') or since_ms) >= since_ms
+    ]
+
+
+def fetch_revolut_wallet(session):
+    """{'wallet_id', 'pockets': [{'id', 'type', 'currency', 'balance'}]} from the
+    wallet endpoint, or None when it doesn't answer as expected. Never an error:
+    the endpoint is a guess (REVOLUT_WALLET_URL), and an expired session is
+    reported by the transactions request that follows."""
+    try:
+        payload = revolut_request(session, REVOLUT_WALLET_URL)
+    except SyncError:
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get('pockets'), list):
+        return None
+    pockets = [
+        {
+            'id': str(pocket['id']),
+            'type': str(pocket.get('type') or '').upper(),
+            'currency': str(pocket.get('currency') or '').upper(),
+            'balance': pocket.get('balance'),
+        }
+        for pocket in payload['pockets'] if isinstance(pocket, dict) and pocket.get('id')
+    ]
+    return {'wallet_id': str(payload.get('id') or ''), 'pockets': pockets}
+
+
+def fetch_revolut_custom_categories(session):
+    """{uuid: name} of the user's own Revolut categories, which transactions carry
+    as ids. Never an error, and {} for anything but a list of {'id', 'name'}
+    (bare, or under a key of the answer)."""
+    try:
+        payload = revolut_request(session, REVOLUT_CUSTOM_CATEGORIES_URL)
+    except SyncError:
+        return {}
+    if isinstance(payload, dict):
+        payload = next((value for value in payload.values() if isinstance(value, list)), [])
+    if not isinstance(payload, list):
+        return {}
+    return {
+        item['id'].lower(): item['name'].strip()
+        for item in payload
+        if isinstance(item, dict) and isinstance(item.get('id'), str) and UUID_RE.match(item['id'])
+        and isinstance(item.get('name'), str) and item['name'].strip()
+    }
+
+
+# --- Revolut login window ----------------------------------------------------
+# The Sync page's "Log in and sync" opens a browser window at app.revolut.com
+# with Playwright. The user logs in there; the session is read from a request
+# the page itself makes once logged in, so nothing is copied or pasted.
+
+REVOLUT_LOGIN_URL = 'https://app.revolut.com/'
+REVOLUT_LOGIN_TIMEOUT = 240
+# Once logged in, how long the page gets to make its first requests (they name
+# the wallet and the pockets).
+REVOLUT_SETTLE_SECONDS = 4
+REVOLUT_MAX_OBSERVED_PATHS = 80
+# A Chromium browser already installed, in order of preference; REVOLUT_BROWSER_PATH
+# overrides it. Without any, Playwright's own Chromium is used if it was
+# installed (`uv run playwright install chromium`).
+REVOLUT_BROWSER_PATHS = (
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/brave-browser',
+    '/usr/bin/microsoft-edge',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    r'C:\Program Files\Google\Chrome\Application\chrome.exe',
+    r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
+    r'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe',
+    r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+)
+_revolut_window_lock = threading.Lock()
+_ID_SEGMENT_RE = re.compile(r'^(?:[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,}|\d{4,})$', re.IGNORECASE)
+
+
+def revolut_browser_path():
+    """The browser the login window runs in, or None for Playwright's own."""
+    configured = os.environ.get('REVOLUT_BROWSER_PATH')
+    if configured:
+        return configured
+    return next((path for path in REVOLUT_BROWSER_PATHS if os.path.exists(path)), None)
+
+
+def revolut_api_url(url):
+    """The parsed URL when it is a request to Revolut's web API on exactly
+    app.revolut.com over https, else None."""
+    parsed = urlparse(url or '')
+    if parsed.scheme != 'https' or parsed.hostname != REVOLUT_HOST or not parsed.path.startswith('/api/'):
+        return None
+    return parsed
+
+
+def revolut_url_ids(url):
+    """(walletId, internalPocketId) named in a Revolut API URL ('' when absent)."""
+    parsed = revolut_api_url(url)
+    if not parsed:
+        return '', ''
+    query = parse_qs(parsed.query)
+    return (query.get('walletId') or [''])[0], (query.get('internalPocketId') or [''])[0]
+
+
+def revolut_api_path(url):
+    """A Revolut API URL's path with its ids masked and no query, to list which
+    endpoints the page called without keeping anything personal. None otherwise."""
+    parsed = revolut_api_url(url)
+    if not parsed:
+        return None
+    return '/'.join('{id}' if _ID_SEGMENT_RE.match(part) else part for part in parsed.path.split('/'))
+
+
+def is_revolut_session_response(url, status, request_headers):
+    """Whether a response shows a logged-in session: the user's own data answered
+    with 200 to a request carrying the device id."""
+    parsed = revolut_api_url(url)
+    return bool(
+        parsed and status == 200 and parsed.path.startswith('/api/retail/user/current')
+        and (request_headers or {}).get('x-device-id')
+    )
+
+
+def revolut_session_from_headers(headers, cookie=''):
+    """The session dict parse_revolut_curl returns, from a browser request's headers."""
+    headers = {
+        name.lower(): value for name, value in (headers or {}).items()
+        if not name.startswith(':')  # HTTP/2 pseudo-headers
+    }
+    return {
+        'cookie': headers.get('cookie') or cookie,
+        'device_id': headers.get('x-device-id', ''),
+        'wallet_id': '',
+        'pocket_id': '',
+        'headers': {k: v for k, v in headers.items() if k not in REVOLUT_SKIPPED_HEADERS},
+    }
+
+
+def capture_revolut_session(profile_dir, known_wallet_id='', timeout=REVOLUT_LOGIN_TIMEOUT):
+    """Open a browser window at app.revolut.com on the profile in `profile_dir`,
+    wait for the user to log in and read the session from the page's own requests.
+    Returns {'session', 'wallet', 'observed_pockets', 'paths'}: the session (with
+    its wallet id), fetch_revolut_wallet's answer, the pocket ids and the masked
+    API paths the page asked for. The profile's cookies are cleared before the
+    window closes, so no session stays on disk."""
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise SyncError('The login window needs Playwright (`uv sync`). Paste a cURL instead.') from None
+    if not _revolut_window_lock.acquire(blocking=False):
+        raise SyncError('A Revolut login window is already open. Log in there, or close it and try again.')
+    try:
+        os.makedirs(profile_dir, mode=0o700, exist_ok=True)
+        seen = {'wallet_id': '', 'pockets': set(), 'paths': set(), 'response': None}
+
+        def on_request(request):
+            wallet_id, pocket_id = revolut_url_ids(request.url)
+            seen['wallet_id'] = seen['wallet_id'] or wallet_id
+            if pocket_id:
+                seen['pockets'].add(pocket_id)
+            path = revolut_api_path(request.url)
+            if path and len(seen['paths']) < REVOLUT_MAX_OBSERVED_PATHS:
+                seen['paths'].add(path)
+
+        def on_response(response):
+            # Only noted here; its headers are read outside the event handler.
+            if not seen['response'] and is_revolut_session_response(
+                    response.url, response.status, response.request.headers):
+                seen['response'] = response
+
+        options = {'headless': False}
+        browser_path = revolut_browser_path()
+        if browser_path:
+            options['executable_path'] = browser_path
         try:
-            response = requests.get(
-                REVOLUT_TRANSACTIONS_URL,
-                headers=headers,
-                params={**params, 'to': epoch},
-                timeout=HTTP_TIMEOUT,
-                allow_redirects=False,
-                stream=True,
-            )
-        except requests.RequestException as exc:
-            # Only the error type: requests messages can quote header values
-            # (the session cookie), and flash messages live in the cookie.
-            raise SyncError(f'Revolut request failed ({type(exc).__name__}).')
-        if response.status_code == 401:
-            raise SyncError('The Revolut session expired. Copy a fresh cURL and try again right away.')
-        payload = read_json_response(response, 'Revolut')
-        if isinstance(payload, dict):
-            if payload.get('code') == 9039:
-                raise SyncError('The Revolut session expired. Copy a fresh cURL and try again right away.')
-            raise SyncError(f"Revolut returned an error: {payload.get('message') or payload}")
-        for transaction in payload:
-            leg_id = transaction.get('legId') or transaction.get('id')
-            if leg_id:
-                by_leg[leg_id] = transaction
-    return list(by_leg.values())
+            with sync_playwright() as playwright:
+                try:
+                    context = playwright.chromium.launch_persistent_context(profile_dir, **options)
+                except PlaywrightError:
+                    raise SyncError(
+                        'Could not open a browser window. Install Chrome, set REVOLUT_BROWSER_PATH to a '
+                        'Chromium browser, or run `uv run playwright install chromium`.') from None
+                try:
+                    context.on('request', on_request)
+                    context.on('response', on_response)
+                    page = context.pages[0] if context.pages else context.new_page()
+                    page.goto(REVOLUT_LOGIN_URL, wait_until='commit')
+
+                    deadline = time.monotonic() + timeout
+                    session = wallet = None
+                    probed = False
+                    settle_until = None
+                    while True:
+                        if time.monotonic() > deadline:
+                            if session:
+                                raise SyncError(
+                                    'Logged in, but Revolut did not name the wallet. Open the window again and '
+                                    'click "See all" under the transactions.')
+                            raise SyncError('No Revolut login within a few minutes; nothing was fetched.')
+                        page.wait_for_timeout(300)
+                        if not session and seen['response']:
+                            request = seen['response'].request
+                            cookie = '; '.join(
+                                f"{item['name']}={item['value']}" for item in context.cookies(REVOLUT_LOGIN_URL))
+                            session = revolut_session_from_headers(request.all_headers(), cookie)
+                            if not session['cookie'] or not session['device_id']:
+                                session, seen['response'] = None, None
+                                continue
+                            settle_until = time.monotonic() + REVOLUT_SETTLE_SECONDS
+                        if not session or time.monotonic() < settle_until:
+                            continue
+                        if not probed:
+                            wallet = fetch_revolut_wallet(session)
+                            probed = True
+                        wallet_id = seen['wallet_id'] or (wallet or {}).get('wallet_id') or known_wallet_id
+                        if wallet_id:
+                            session['wallet_id'] = wallet_id
+                            return {
+                                'session': session,
+                                'wallet': wallet,
+                                'observed_pockets': sorted(seen['pockets']),
+                                'paths': sorted(seen['paths']),
+                            }
+                finally:
+                    try:
+                        # Leave Revolut's page first: while it runs it writes its
+                        # cookies back, and none may stay in the profile.
+                        for open_page in context.pages:
+                            open_page.goto('about:blank')
+                        context.clear_cookies()
+                        context.close()
+                    except PlaywrightError:
+                        pass  # the window was already closed
+        except PlaywrightError:
+            # Never the error's text: it can quote the page's URL or headers.
+            raise SyncError('The Revolut window was closed before the sync could start; nothing was fetched.') from None
+    finally:
+        _revolut_window_lock.release()
 
 
 def _revolut_epoch_to_iso(value):

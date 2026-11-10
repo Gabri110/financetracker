@@ -27,7 +27,7 @@ uv run pytest          # test suite
 
 Use `uv` for all Python work here: it's a uv project (`pyproject.toml` + `uv.lock`, `package = false`).
 Add dependencies with `uv add <pkg>` (`uv add --dev` for tools) and commit the updated `uv.lock`; no
-`requirements*.txt`, bare `pip` or `python -m venv`. Docker (`uv sync --locked --no-dev`) and CI
+`requirements*.txt`, bare `pip` or `python -m venv`. Docker (`uv sync --locked --no-default-groups`) and CI
 (`uv sync --locked`) install from the lock, so a stale lock fails the build.
 
 The SQLite DB is auto-created on first request via `init_db()`, which then runs the schema
@@ -101,11 +101,20 @@ folders) on the `/data` volume.
 - Category matching for imports: `match_import_category` (rules via `load_category_rules` +
   `auto_categorize_transaction`, then a loose name match).
 - Revolut merges every pocket of a currency into one account. Its credit card's purchases
-  aren't exported, only the repayment pair into the `CREDIT` pocket: the current-account
-  leg is booked as an expense (`REVOLUT_CREDIT_REPAYMENT_TEXT`) and the card leg is skipped.
+  aren't in the wallet feed, only the repayment pair into the `CREDIT` pocket; the Sync page
+  fetches the card pocket on its own. Without a card account the repayment's current-account
+  leg is booked as an expense (`REVOLUT_CREDIT_REPAYMENT_TEXT`) and the card rows are skipped.
+  With `credit_account_id` set on the Import page (optionally from `credit_from_date`), the
+  card pocket's rows (`parse_revolut_csv`'s `card_rows`: purchases and withdrawals as expenses,
+  refunds as unlinked internal transfers, `REVOLUT_CARD_REFUND_TYPES`) are booked in that account,
+  and each repayment is a transfer:
+  `link_revolut_card_repayments` links the card leg to the row that paid it (the wallet's
+  `rev_` leg or the bank feed's `rvb_` row of that amount within 3 days) and retypes it, also
+  for repayments booked as spending before. The account's balance is checked against the
+  pocket's running balance on every import.
   With "create investments" on, the money-market fund pocket (`SAVINGS_EXTERNAL`) goes to a
   Money Market Fund holding instead (see Investments). The USD/GBP funds aren't in the wallet
-  export: a cURL copied from a fund's own "See all" page (`internalPocketId`) syncs it. The USD
+  feed: each sync fetches them on their own (`internalPocketId`, see Bank import & Sync). The USD
   fund is an older pocket typed `SAVINGS`, recognised by the fund's name on its transfers
   (`REVOLUT_FUND_POCKET_NAMES`, only where the currency has no `SAVINGS_EXTERNAL` pocket); its
   balance column is no running balance, so it gets no valuations (value it by hand).
@@ -142,8 +151,28 @@ folders) on the `/data` volume.
 - File importers: `BANK_IMPORT_SOURCES` + `BANK_IMPORT_PARSERS` in `app.py`; files live in
   `DATA_DIR/raw/<source>/` (gitignored), dedup by `id_transaction`. Sources marked `archived`
   (B100, Iberia Cards, MyInvestor) are no longer used but kept to re-import historic exports.
-- `/sync` (`sync_connectors.py`, the only module besides `app.py`): Revolut (pasted cURL of the
-  web app's API), Trade Republic (`pytr`), Bankinter/ING/Revolut (Enable Banking PSD2).
+- `/sync` (`sync_connectors.py`, the only module besides `app.py`): Revolut (the web app's API,
+  with the session of a login window or a pasted cURL), Trade Republic (`pytr`),
+  Bankinter/ING/Revolut (Enable Banking PSD2).
+  Revolut's session comes from `capture_revolut_session` ("Log in and sync": Playwright opens an
+  installed Chromium browser on the profile `instance/revolut_browser`, reads the headers of the
+  page's first logged-in request and clears every cookie before closing; the `browser`
+  dependency group, left out of Docker) or `parse_revolut_curl`. Either way
+  `sync_revolut_session` fetches the wallet plus every pocket fetched on its own, into one file:
+  only the fund pockets and the credit card (`REVOLUT_POCKET_KINDS`), named by `revolut.scopes`
+  (earlier syncs), the files (`parse_revolut_csv`'s `pockets`), the wallet endpoint
+  (`fetch_revolut_wallet`) or a pasted pocket cURL. Never a vault or the current account: their
+  own feeds reach back to moves the app holds in another form (it broke the EUR balance once).
+  `revolut.scopes` (ids and dates only) also holds when each was last fetched: a sync asks each
+  for the month before that, a new pocket for two years, and `fetch_revolut_transactions` drops
+  rows from before the date asked (Revolut answers with a quiet pocket's rows however old).
+  A fund pocket's own feed lists each day's return ("Interest earned", `REVOLUT_FUND_RETURN_PREFIXES`):
+  a `RETURN` row that only sets that day's valuation, never a deposit. Rows to and from Revolut's
+  "prefunding wallet" (`REVOLUT_FUND_INTERNAL_TEXT`) are the fund's own side of a move and are
+  skipped. The wallet and custom-category endpoints both answered on the first live run;
+  `sync.revolut` records what each sync fetched and every pocket's balance, and
+  `sync.revolut_outcome` its messages (shown on the card: the login window keeps the request open,
+  and a page left meanwhile loses its flashes).
   Revolut has two feeds: `revolut_bank` (Enable Banking, current accounts, ids `rvb_`; its currency
   accounts share one IBAN, so they map by "IBAN CUR", `key_by_currency`) books the
   cash from its from-date, which its first import sets to the wallet sync's newest day
@@ -163,10 +192,10 @@ folders) on the `/data` volume.
   differences, except Private Equity Fund holdings, which take TR's quantity (it includes
   paid, unsettled savings-plan units).
   State lives in user settings: `sync.<source>`, `enable_banking.<source>`,
-  `revolut.custom_categories`, `sync.auto`. See `INSTALL.md`.
+  `revolut.custom_categories`, `revolut.scopes`, `sync.auto`. See `INSTALL.md`.
 - Automatic sync: when `auto_sync_due` (on by default, never in debug mode, at most every
   `AUTO_SYNC_INTERVAL`), `base.html` shows a banner whose script POSTs `/sync/auto`, which runs
-  `unattended_sync_steps` (Trade Republic + Enable Banking banks; Revolut needs a pasted cURL),
+  `unattended_sync_steps` (Trade Republic + Enable Banking banks; Revolut's wallet needs a login),
   skipping a source synced in that interval, and answers the messages as JSON. File importers
   imported once (Edenred, Mintos: `folder_import_sources`) are imported again whenever their folder
   has a file changed since `files_imported_at.<source>` (`folder_imports_pending`), without waiting
@@ -183,8 +212,9 @@ folders) on the `/data` volume.
   transactions), restored via `/import/full`. Only the spreadsheet export is safe to share:
   the database also holds the password hash, `session_token` and `user_settings` (IBANs,
   Enable Banking consent, sync status).
-- Credentials that open the bank accounts never belong in the repo or in a chat: the pasted
-  Revolut cURL (used once, never stored), `~/.pytr/` (pytr's phone, PIN and cookies), the
+- Credentials that open the bank accounts never belong in the repo or in a chat: the Revolut
+  session (a login window's or a pasted cURL's: used once, never stored; the window's profile
+  `instance/revolut_browser` keeps no cookies), `~/.pytr/` (pytr's phone, PIN and cookies), the
   Enable Banking `.pem`, `instance/secret_key`. The local `.claude/settings.json` denies Claude
   Read access to them; `.git/hooks/pre-commit` refuses data and key files.
 - `.git/hooks/pre-push` (local, not versioned) runs `.git/hooks/scan_push.py` on the commits
@@ -220,7 +250,7 @@ In place (keep it that way; `tests/test_security.py` covers it):
   which tickers you hold.
 - A failing Sync step (`run_sync_step` / `sync_error_message`) is rolled back and flashes only
   the exception type for anything but `SyncError`: exception text and debugger frames can hold
-  the pasted cURL or the Enable Banking key. Don't sync with `FLASK_DEBUG=1`.
+  the Revolut session or the Enable Banking key. Don't sync with `FLASK_DEBUG=1`.
 
 Deliberately **not** implemented (revisit before exposing the app): per-user import folders
 (`data/raw` is shared), ownership checks on every form ID, per-user exchange rates, and regex-rule

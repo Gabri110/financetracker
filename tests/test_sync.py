@@ -125,15 +125,38 @@ def import_with_settings(db, user_id, source, settings):
 # --- stubbed connectors -----------------------------------------------------
 
 @pytest.fixture
-def revolut(monkeypatch):
-    fake = SimpleNamespace(transactions=[], calls=[])
+def revolut(app, monkeypatch):
+    """Revolut's side of a sync: `transactions` answer the wallet, `pockets[id]` a
+    pocket fetched on its own (`errors[id]` raises instead), `wallet` is the wallet
+    endpoint's answer, `categories` Revolut's names for the custom categories and
+    `paths` what the login window saw its page ask for."""
+    fake = SimpleNamespace(transactions=[], pockets={}, errors={}, wallet=None, categories={},
+                           paths=[], calls=[], windows=[])
 
     def fetch(session, since):
         fake.calls.append({'session': session, 'since': since})
-        return list(fake.transactions)
+        if session['wallet_id']:
+            return list(fake.transactions)
+        if session['pocket_id'] in fake.errors:
+            raise fake.errors[session['pocket_id']]
+        return list(fake.pockets.get(session['pocket_id'], []))
+
+    def capture(profile_dir, known_wallet_id=''):
+        fake.windows.append({'profile_dir': profile_dir, 'known_wallet_id': known_wallet_id})
+        session = {'headers': {}, 'cookie': 'token=secret', 'device_id': 'device-1',
+                   'wallet_id': known_wallet_id or (fake.wallet or {}).get('wallet_id') or 'w-1', 'pocket_id': ''}
+        return {'session': session, 'wallet': fake.wallet, 'observed_pockets': ['cur'], 'paths': list(fake.paths)}
 
     monkeypatch.setattr(sync_connectors, 'fetch_revolut_transactions', fetch)
+    monkeypatch.setattr(sync_connectors, 'fetch_revolut_wallet', lambda session: fake.wallet)
+    monkeypatch.setattr(sync_connectors, 'fetch_revolut_custom_categories', lambda session: dict(fake.categories))
+    monkeypatch.setattr(sync_connectors, 'capture_revolut_session', capture)
     return fake
+
+
+def fetched_scopes(fake):
+    """(wallet id or pocket id, first date asked for) of every fetch, in order."""
+    return [(call['session']['wallet_id'] or call['session']['pocket_id'], call['since']) for call in fake.calls]
 
 
 @pytest.fixture
@@ -436,9 +459,9 @@ def test_revolut_sync_needs_one_manual_import_then_imports(client, db, user_id, 
     status = setting(db, user_id, 'sync.revolut')
     assert (status['result'], status['imported'], status['fetched']) == ('imported', 2, 2)
 
-    # The next sync starts a month before the newest imported row and adds no duplicates.
+    # The next sync starts a month before the last one and adds no duplicates.
     page = page_text(client.post('/sync/revolut', data={'curl': REVOLUT_CURL}, follow_redirects=True))
-    assert revolut.calls[-1]['since'] == date(2026, 3, 3) - timedelta(days=ft.SYNC_FETCH_OVERLAP_DAYS)
+    assert revolut.calls[-1]['since'] == date.today() - timedelta(days=ft.SYNC_FETCH_OVERLAP_DAYS)
     assert 'Revolut: imported 0 new, updated 2 existing' in page
     assert [row[0] for row in transaction_rows(db)] == ['rev_l1', 'rev_l2']
 
@@ -874,7 +897,7 @@ def test_archived_sources_stay_off_the_sync_page(client, db, user_id):
 
 
 @pytest.mark.parametrize('path', [
-    '/sync/all', '/sync/revolut', '/sync/revolut/categories', '/sync/trade_republic/login',
+    '/sync/all', '/sync/revolut', '/sync/revolut/browser', '/sync/revolut/categories', '/sync/trade_republic/login',
     '/sync/bank/bankinter/connect', '/sync/bank/bankinter', '/sync/callback/manual',
     '/sync/upload/edenred_restaurant',
 ])
@@ -1337,3 +1360,685 @@ def test_revolut_bank_feed_tells_currency_accounts_with_one_iban_apart(db, user_
         'enabled_currencies': [f'{IBAN_A} EUR', f'{IBAN_A} GBP'],
     })
     assert sorted((row[1], row[3]) for row in transaction_rows(db)) == [(eur_id, 100.0), (gbp_id, 86.0)]
+
+
+# --- Revolut: one session, every pocket ------------------------------------------
+
+REVOLUT_EUR_SETTINGS = {'enabled_currencies': ['EUR']}
+MONTH_BACK = timedelta(days=ft.SYNC_FETCH_OVERLAP_DAYS)
+FIRST_FETCH = timedelta(days=ft.REVOLUT_FIRST_FETCH_DAYS)
+
+
+def revolut_card_repayment(day=27):
+    return [
+        revolut_tx('pay', -2331, day, id='rep-1', type='TRANSFER', description='To EUR', category='transfers',
+                   account={'id': 'cur', 'type': 'CURRENT'}),
+        revolut_tx('card', 2331, day, id='rep-1', type='TRANSFER', description='From EUR', category='transfers',
+                   account={'id': 'cred', 'type': 'CREDIT'}),
+    ]
+
+
+def test_parse_revolut_csv_names_the_pockets_fetched_on_their_own():
+    text, _ = sync_connectors.revolut_transactions_to_csv(revolut_card_repayment(), {})
+    assert ft.parse_revolut_csv(text)['pockets'] == {'cred': {'kind': 'credit', 'currency': 'EUR'}}
+    assert ft.parse_revolut_csv(revolut_fund_csv())['pockets'] == {
+        'fund': {'kind': 'fund', 'currency': 'EUR', 'last_date': '2026-03-05'}}
+    # The older USD fund typed SAVINGS is a fund pocket; an ordinary vault is not named.
+    assert ft.parse_revolut_csv(revolut_usd_fund_csv())['pockets'] == {
+        'vault': {'kind': 'fund', 'currency': 'USD', 'last_date': '2026-03-05'}}
+    assert list(ft.parse_revolut_csv(revolut_usd_fund_csv(with_external_pocket=True))['pockets']) == ['fund']
+
+
+def test_one_revolut_session_fetches_the_wallet_and_every_pocket(client, db, user_id, revolut):
+    today = date.today()
+    account_id = make_account(db, user_id, 'Revolut EUR')
+    save_setting(db, user_id, 'bank_import.revolut',
+                 {'currency_accounts': {'EUR': account_id}, **REVOLUT_EUR_SETTINGS})
+    # Fetched by earlier syncs: the EUR fund pocket and a card repayment.
+    card_text, _ = sync_connectors.revolut_transactions_to_csv(revolut_card_repayment(), {})
+    write_source_file('revolut', '2026_03_06_sync.csv', revolut_fund_csv())
+    write_source_file('revolut', '2026_03_28_sync.csv', card_text)
+    # The wallet endpoint names a fund the files don't know, the current account and a vault.
+    revolut.wallet = {'wallet_id': 'w-9', 'pockets': [
+        {'id': 'cur', 'type': 'CURRENT', 'currency': 'EUR', 'balance': 125000},
+        {'id': 'gbp-fund', 'type': 'SAVINGS_EXTERNAL', 'currency': 'GBP', 'balance': 30000},
+        {'id': 'vault', 'type': 'SAVINGS', 'currency': 'EUR', 'balance': 0},
+        {'id': 'coin', 'type': 'CURRENT', 'currency': 'FLR', 'balance': 777000000000},
+    ]}
+    revolut.transactions = [revolut_tx('w1', -350, 2, account={'id': 'cur', 'type': 'CURRENT'})]
+    revolut.pockets = {
+        'cred': [revolut_tx('p1', -1500, 3, account={'id': 'cred', 'type': 'CREDIT'}),
+                 revolut_tx('card', 2331, 27, id='rep-1', type='TRANSFER', account={'id': 'cred', 'type': 'CREDIT'})],
+        'gbp-fund': [revolut_tx('g1', 5000, 4, type='TRANSFER', currency='GBP', balance=5000,
+                                account={'id': 'gbp-fund', 'type': 'SAVINGS_EXTERNAL'})],
+    }
+
+    page = page_text(client.post('/sync/revolut', data={'curl': REVOLUT_CURL}, follow_redirects=True))
+
+    # The wallet of the pasted request, then each pocket: the card from the start (the
+    # files only hold its repayments), the fund on file from its newest day there, the
+    # new fund from the start. The current account and the vault are the wallet feed's:
+    # their own feeds reach back to moves the app holds in another form.
+    assert fetched_scopes(revolut) == [
+        ('w-1', today - FIRST_FETCH),
+        ('cred', today - FIRST_FETCH),
+        ('fund', date(2026, 3, 5) - MONTH_BACK),
+        ('gbp-fund', today - FIRST_FETCH),
+    ]
+    assert 'Revolut: fetched the wallet and 3 pockets on their own (credit card, EUR fund, GBP fund).' in page
+    assert 'Revolut credit card: 2 rows fetched but not booked. Pick a credit card account' in page
+    # Everything lands in one new file; the card's rows are in it but not imported yet.
+    assert len(folder_files('revolut')) == 3
+    with open(os.path.join(ft.BANK_IMPORT_SOURCES['revolut']['folder'], folder_files('revolut')[-1])) as handle:
+        assert {row['legId'] for row in csv.DictReader(handle)} == {'w1', 'p1', 'card', 'g1'}
+    assert 'rev_p1' not in [row[0] for row in transaction_rows(db)]
+
+    scopes = setting(db, user_id, 'revolut.scopes')
+    assert (scopes['wallet_id'], scopes['wallet_synced']) == ('w-1', today.isoformat())
+    assert scopes['pockets'] == {
+        'cred': {'synced': today.isoformat(), 'kind': 'credit', 'currency': 'EUR'},
+        'fund': {'synced': today.isoformat(), 'kind': 'fund', 'currency': 'EUR'},
+        'gbp-fund': {'synced': today.isoformat(), 'kind': 'fund', 'currency': 'GBP'},
+    }
+    status = setting(db, user_id, 'sync.revolut')
+    assert status['pocket_ids_from'] == {'files': 2, 'wallet': 1}
+    assert (status['wallet_endpoint'], status['card_types']) == (True, {'CARD_PAYMENT': 1, 'TRANSFER': 1})
+    # What Revolut says every pocket holds is kept and shown, vaults included.
+    assert status['pocket_balances'] == [
+        {'type': 'CURRENT', 'currency': 'EUR', 'balance': 125000},
+        {'type': 'SAVINGS_EXTERNAL', 'currency': 'GBP', 'balance': 30000},
+        {'type': 'SAVINGS', 'currency': 'EUR', 'balance': 0},
+        {'type': 'CURRENT', 'currency': 'FLR', 'balance': 777000000000},
+    ]
+    sync_page = page_text(client.get('/sync'))
+    assert 'savings external £300.00' in sync_page
+    # A crypto pocket is counted in its own units: named, not shown as money.
+    assert 'Also holding (not tracked here): FLR.' in sync_page and '777' not in sync_page
+
+    # The next sync asks every scope for a month, even with no wallet endpoint.
+    revolut.calls.clear()
+    revolut.wallet = None
+    client.post('/sync/revolut', data={'curl': REVOLUT_CURL})
+    assert fetched_scopes(revolut) == [
+        (scope, today - MONTH_BACK) for scope in ('w-1', 'cred', 'fund', 'gbp-fund')]
+
+
+def revolut_fund_feed_csv():
+    """A fund pocket as its own feed lists it: 300.00 put in, then each day's return
+    as a row of its own, the balance running along."""
+    fund = {'id': 'fund', 'type': 'SAVINGS_EXTERNAL'}
+    text, _ = sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('in-c', -30000, 2, id='mv-1', type='TRANSFER', account={'id': 'cur', 'type': 'CURRENT'},
+                   description='To Fondos Monetarios Flexibles', category='transfers'),
+        revolut_tx('in-f', 30000, 2, id='mv-1', type='TRANSFER', balance=30000, account=fund,
+                   description='To Fondos Monetarios Flexibles', category='transfers'),
+        revolut_tx('r1', 5, 3, type='TRANSFER', balance=30005, account=fund,
+                   description='Interest earned - Fondos Monetarios Flexibles', category='investment'),
+        revolut_tx('r2', 6, 4, type='TRANSFER', balance=30011, account=fund,
+                   description='Interest earned - Fondos Monetarios Flexibles', category='investment'),
+    ], {})
+    return text
+
+
+def test_a_revolut_fund_daily_return_moves_the_value_not_the_money_put_in(db, user_id):
+    write_source_file('revolut', '2026_03_06_sync.csv', revolut_fund_feed_csv())
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    settings = {'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR'],
+                'create_investments': True, 'investment_account_id': make_investment_account(db, user_id, 'Funds')}
+    plan = ft.build_bank_import_plan(db, user_id, 'revolut', dict(settings))
+    assert (plan['investment_plan']['new_count'], plan['investment_plan']['existing_count']) == (1, 0)
+
+    result = import_with_settings(db, user_id, 'revolut', dict(settings))
+
+    assert (result['ops_created'], result['ops_skipped']) == (1, 0)
+    assert [(row['operation_type'], row['amount']) for row in db.execute('SELECT * FROM investment_operations')] == [
+        ('deposit', 300.0)]
+    holding = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Fondos Monetarios Flexibles EUR'"
+                         ).fetchone()
+    assert (holding['avg_cost'], holding['current_price']) == (300, 300.11)
+    assert [(row['valuation_date'], row['total_value'], row['return_amount']) for row in db.execute(
+        'SELECT * FROM investment_valuations ORDER BY valuation_date')] == [
+        ('2026-03-02', 300.0, 0.0), ('2026-03-03', 300.05, 0.05), ('2026-03-04', 300.11, 0.06)]
+    # Only the current-account leg is cash.
+    assert transaction_rows(db) == [('rev_in-c', cash_id, 'transfer', -300.0)]
+
+    again = import_with_settings(db, user_id, 'revolut', dict(settings))
+    assert (again['ops_created'], again['ops_skipped']) == (0, 1)
+    assert db.execute('SELECT COUNT(*) FROM investment_valuations').fetchone()[0] == 3
+
+
+def test_an_old_revolut_fund_pocket_stays_the_fund_next_to_a_pocket_of_returns(db, user_id):
+    # The USD fund: its moves are in the older SAVINGS pocket, and a newer
+    # SAVINGS_EXTERNAL pocket only lists each day's return, with the fund's balance.
+    returns = {'id': 'usd-ext', 'type': 'SAVINGS_EXTERNAL'}
+    old_pocket = list(csv.DictReader(io.StringIO(revolut_usd_fund_csv())))
+    return_rows = list(csv.DictReader(io.StringIO(sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('ret-1', 54, 6, type='TRANSFER', currency='USD', balance=75054, account=returns,
+                   description='Interest earned - Fondos Monetarios Flexibles'),
+    ], {})[0])))
+    write_source_file('revolut', '2026_03_06_sync.csv',
+                      sync_connectors.rows_to_csv_text(sync_connectors.REVOLUT_CSV_FIELDS, old_pocket + return_rows))
+    cash_id = make_account(db, user_id, 'Revolut USD', currency='USD')
+    result = import_with_settings(db, user_id, 'revolut', {
+        'currency_accounts': {'USD': cash_id}, 'enabled_currencies': ['USD'],
+        'create_investments': True, 'investment_account_id': make_investment_account(db, user_id, 'Funds'),
+    })
+    assert result['ops_created'] == 2
+    assert [row[0] for row in transaction_rows(db)] == ['rev_in-c', 'rev_out-c']
+    holding = db.execute("SELECT * FROM investment_holdings WHERE asset_name = 'Fondos Monetarios Flexibles USD'"
+                         ).fetchone()
+    # 1000 in, 300 out; the return pocket's balance values it.
+    assert (holding['avg_cost'], holding['current_price']) == (700, 750.54)
+
+
+def test_revolut_prefunding_wallet_rows_are_neither_cash_nor_fund_moves():
+    vault = {'id': 'vault', 'type': 'SAVINGS'}
+    text, _ = sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('sale', 250000, 2, type='TRANSFER', account=vault,
+                   description='Savings vault withdrawal from prefunding wallet'),
+        revolut_tx('buy', -1500, 3, type='TRANSFER', account=vault,
+                   description='Savings vault topup prefunding wallet'),
+        revolut_tx('out-v', -250000, 2, id='mv-1', type='TRANSFER', account=vault, description='From vault'),
+        revolut_tx('out-c', 250000, 2, id='mv-1', type='TRANSFER', account={'id': 'cur', 'type': 'CURRENT'},
+                   description='From vault'),
+    ], {})
+    parsed = ft.parse_revolut_csv(text)
+    assert parsed['skipped'] == {'FUND_INTERNAL': 2}
+    assert [row['id_transaction'] for row in parsed['rows']] == ['rev_out-v', 'rev_out-c']
+    assert parsed['investment_rows'] == []
+
+
+def test_the_last_revolut_sync_stays_on_the_page(client, db, user_id, revolut, monkeypatch):
+    # The login window keeps the request open for minutes: a page left meanwhile
+    # never shows the flashed messages, so they are kept with the sync.
+    account_id = make_account(db, user_id, 'Revolut EUR')
+    save_setting(db, user_id, 'bank_import.revolut',
+                 {'currency_accounts': {'EUR': account_id}, **REVOLUT_EUR_SETTINGS})
+    revolut.transactions = [revolut_tx('l1', -350, 2)]
+    client.post('/sync/revolut/browser')
+    client.get('/sync')  # shows and uses up the flashed messages
+    page = page_text(client.get('/sync'))
+    assert 'Last Revolut sync' in page and 'Revolut: imported 1 new, updated 0 existing' in page
+
+    def closed(profile_dir, known_wallet_id=''):
+        raise SyncError('The Revolut window was closed before the sync could start; nothing was fetched.')
+
+    monkeypatch.setattr(sync_connectors, 'capture_revolut_session', closed)
+    client.post('/sync/revolut/browser')
+    client.get('/sync')
+    assert 'The Revolut window was closed before the sync could start' in page_text(client.get('/sync'))
+
+
+def test_a_revolut_pocket_that_fails_is_skipped_but_an_expired_session_stops_the_sync(client, db, user_id, revolut):
+    save_setting(db, user_id, 'revolut.scopes', {'wallet_id': 'w-1', 'wallet_synced': '2026-03-01', 'pockets': {
+        'gone': {'kind': 'fund', 'currency': 'USD', 'synced': '2026-03-01'},
+        'kept': {'kind': 'fund', 'currency': 'GBP', 'synced': '2026-03-01'},
+    }})
+    revolut.errors['gone'] = SyncError('Revolut returned an error: no such pocket')
+
+    page = page_text(client.post('/sync/revolut', data={'curl': REVOLUT_CURL}, follow_redirects=True))
+    assert 'Revolut: the USD fund was not fetched (Revolut returned an error: no such pocket)' in page
+    scopes = setting(db, user_id, 'revolut.scopes')
+    # The failed pocket keeps its date and is tried again next time.
+    assert scopes['pockets']['gone']['synced'] == '2026-03-01'
+    assert scopes['pockets']['kept']['synced'] == date.today().isoformat()
+    assert len(folder_files('revolut')) == 1
+
+    save_setting(db, user_id, 'revolut.scopes', {**scopes, 'wallet_synced': '2026-03-01'})
+    revolut.errors['gone'] = SyncError('The Revolut session expired.', action='login')
+    page = page_text(client.post('/sync/revolut', data={'curl': REVOLUT_CURL}, follow_redirects=True))
+    assert 'Revolut: The Revolut session expired.' in page
+    assert setting(db, user_id, 'revolut.scopes')['wallet_synced'] == '2026-03-01'
+
+
+def test_a_cURL_of_a_fund_page_alone_fetches_that_pocket(client, db, user_id, revolut):
+    curl = REVOLUT_CURL.replace('walletId=w-1', 'internalPocketId=usd-fund')
+    client.post('/sync/revolut', data={'curl': curl})
+    assert fetched_scopes(revolut) == [('usd-fund', date.today() - FIRST_FETCH)]
+    scopes = setting(db, user_id, 'revolut.scopes')
+    assert (scopes['wallet_id'], list(scopes['pockets'])) == ('', ['usd-fund'])
+
+    # Once a wallet request was pasted, its id is kept: a fund page's cURL then syncs everything.
+    client.post('/sync/revolut', data={'curl': REVOLUT_CURL})
+    revolut.calls.clear()
+    client.post('/sync/revolut', data={'curl': curl})
+    assert [scope for scope, _ in fetched_scopes(revolut)] == ['w-1', 'usd-fund']
+
+
+def test_revolut_login_window_syncs_without_a_paste(client, db, user_id, revolut):
+    account_id = make_account(db, user_id, 'Revolut EUR')
+    save_setting(db, user_id, 'bank_import.revolut',
+                 {'currency_accounts': {'EUR': account_id}, **REVOLUT_EUR_SETTINGS})
+    revolut.transactions = [revolut_tx('l1', -350, 2)]
+    revolut.wallet = {'wallet_id': 'w-1', 'pockets': [
+        {'id': 'usd-fund', 'type': 'SAVINGS_EXTERNAL', 'currency': 'USD', 'balance': 500000}]}
+    revolut.paths = ['/api/retail/user/current/wallet', '/api/retail/pockets/{id}']
+
+    assert 'Log in and sync' in page_text(client.get('/sync'))
+    page = page_text(client.post('/sync/revolut/browser', follow_redirects=True))
+
+    assert 'Revolut: imported 1 new, updated 0 existing' in page
+    assert revolut.windows == [{'profile_dir': ft.REVOLUT_PROFILE_DIR, 'known_wallet_id': ''}]
+    # The pocket the page itself asked for (the current account's) is not fetched on its own.
+    assert [scope for scope, _ in fetched_scopes(revolut)] == ['w-1', 'usd-fund']
+    status = setting(db, user_id, 'sync.revolut')
+    assert status['pocket_ids_from'] == {'wallet': 1}
+    assert status['paths'] == revolut.paths
+    # Shown on the page, so a first run tells what Revolut's page asked for.
+    assert '/api/retail/pockets/{id}' in page
+    # The session itself is nowhere in what was kept.
+    assert 'token=secret' not in str(status) + str(setting(db, user_id, 'revolut.scopes'))
+
+    # The wallet id found once is offered to the next window.
+    client.post('/sync/revolut/browser')
+    assert revolut.windows[-1]['known_wallet_id'] == 'w-1'
+
+
+def test_sync_all_opens_the_revolut_window_only_when_asked(client, revolut):
+    client.post('/sync/all')
+    assert revolut.windows == []
+    client.post('/sync/all', data={'revolut_window': '1'})
+    assert len(revolut.windows) == 1
+    # A pasted cURL is used instead of opening a window.
+    client.post('/sync/all', data={'revolut_window': '1', 'curl': REVOLUT_CURL})
+    assert len(revolut.windows) == 1
+
+
+def test_without_playwright_only_the_curl_is_offered(client, revolut, monkeypatch):
+    monkeypatch.setattr(ft, 'revolut_browser_available', lambda: False)
+    page = page_text(client.get('/sync'))
+    assert 'Log in and sync' not in page and 'Revolut session (cURL)' in page
+    page = page_text(client.post('/sync/revolut/browser', follow_redirects=True))
+    assert 'The Revolut login window is not available here.' in page
+    client.post('/sync/all', data={'revolut_window': '1'})
+    assert revolut.windows == []
+
+
+def test_a_closed_revolut_window_is_reported(client, monkeypatch):
+    def closed(profile_dir, known_wallet_id=''):
+        raise SyncError('The Revolut window was closed before the sync could start; nothing was fetched.')
+
+    monkeypatch.setattr(sync_connectors, 'capture_revolut_session', closed)
+    page = page_text(client.post('/sync/revolut/browser', follow_redirects=True))
+    assert 'Revolut: The Revolut window was closed before the sync could start' in page
+
+
+def test_revolut_names_the_custom_categories_not_named_by_hand(client, db, user_id, revolut):
+    account_id = make_account(db, user_id, 'Revolut EUR')
+    save_setting(db, user_id, 'bank_import.revolut',
+                 {'currency_accounts': {'EUR': account_id}, **REVOLUT_EUR_SETTINGS})
+    save_setting(db, user_id, 'revolut.custom_categories', {CUSTOM_CATEGORY: 'Coffee'})
+    revolut.categories = {CUSTOM_CATEGORY: 'Revolut says cafes', UNNAMED_CATEGORY: 'Pets'}
+    revolut.transactions = [revolut_tx('l1', -350, 2, category=CUSTOM_CATEGORY),
+                            revolut_tx('l2', -900, 3, category=UNNAMED_CATEGORY.upper())]
+
+    page = page_text(client.post('/sync/revolut', data={'curl': REVOLUT_CURL}, follow_redirects=True))
+
+    assert 'Revolut: named 1 custom category from Revolut (Pets).' in page
+    assert 'without a name' not in page
+    assert setting(db, user_id, 'revolut.custom_categories') == {CUSTOM_CATEGORY: 'Coffee', UNNAMED_CATEGORY: 'Pets'}
+    with open(os.path.join(ft.BANK_IMPORT_SOURCES['revolut']['folder'], folder_files('revolut')[-1])) as handle:
+        assert [row['category'] for row in csv.DictReader(handle)] == ['Coffee', 'Pets']
+
+
+class RevolutAnswer:
+    """A requests response carrying JSON, as read_response_body reads it."""
+
+    def __init__(self, payload, status_code=200):
+        self.status_code = status_code
+        self.body = payload if isinstance(payload, bytes) else ft.json.dumps(payload).encode()
+
+    def iter_content(self, chunk_size):
+        yield self.body
+
+    def close(self):
+        pass
+
+
+REVOLUT_SESSION = {'headers': {'accept': 'application/json'}, 'cookie': 'token=secret', 'device_id': 'device-1',
+                   'wallet_id': 'w-1', 'pocket_id': ''}
+
+
+def test_a_revolut_month_with_more_rows_than_a_page_is_fetched_whole(monkeypatch):
+    monkeypatch.setattr(sync_connectors, 'REVOLUT_PAGE_SIZE', 2)
+    month_start = int(datetime.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()) * 1000
+    rows = [{'legId': name, 'startedDate': month_start + offset}
+            for name, offset in (('r1', 4000), ('r2', 3000), ('r3', 2000))]
+    asked = []
+
+    def fake_get(url, params, **kwargs):
+        asked.append(params['to'])
+        # The newest `count` rows up to `to`, as Revolut answers.
+        return RevolutAnswer([row for row in rows if row['startedDate'] <= params['to']][:params['count']])
+
+    monkeypatch.setattr(sync_connectors.requests, 'get', fake_get)
+    fetched = sync_connectors.fetch_revolut_transactions(REVOLUT_SESSION, date.today().replace(day=1))
+
+    assert sorted(row['legId'] for row in fetched) == ['r1', 'r2', 'r3']
+    assert asked[1:] == [month_start + 3000, month_start + 2000]
+
+
+def test_a_full_revolut_page_that_brings_nothing_older_ends_the_month(monkeypatch):
+    monkeypatch.setattr(sync_connectors, 'REVOLUT_PAGE_SIZE', 2)
+    stamp = int(datetime.now().timestamp()) * 1000
+    calls = []
+
+    def fake_get(url, params, **kwargs):
+        calls.append(params)
+        return RevolutAnswer([{'legId': 'a', 'startedDate': stamp}, {'legId': 'b', 'startedDate': stamp}])
+
+    monkeypatch.setattr(sync_connectors.requests, 'get', fake_get)
+    assert len(sync_connectors.fetch_revolut_transactions(REVOLUT_SESSION, date.today())) == 2
+    assert len(calls) == 2  # asked once more up to that moment, then stopped
+
+
+def test_revolut_rows_from_before_the_asked_date_are_dropped(monkeypatch):
+    # A quiet pocket answers with its newest rows however old: a sync must not
+    # bring history from before what the app already holds.
+    since = date.today() - timedelta(days=10)
+    old = int(datetime(since.year, since.month, since.day).timestamp()) * 1000 - 1
+    rows = [{'legId': 'old', 'completedDate': old, 'startedDate': old + 5000},
+            {'legId': 'edge', 'completedDate': old + 1},
+            {'legId': 'new', 'startedDate': old + 86_400_000},
+            {'legId': 'undated'}]
+    monkeypatch.setattr(sync_connectors.requests, 'get', lambda *a, **k: RevolutAnswer(rows))
+    fetched = sync_connectors.fetch_revolut_transactions(REVOLUT_SESSION, since)
+    assert sorted(row['legId'] for row in fetched) == ['edge', 'new', 'undated']
+
+
+def test_fetch_revolut_wallet_reads_the_pockets_and_never_fails(monkeypatch):
+    calls = []
+    answers = [
+        RevolutAnswer({'id': 'w-9', 'pockets': [
+            {'id': 'p1', 'type': 'savings_external', 'currency': 'usd', 'balance': 12345, 'state': 'ACTIVE'},
+            {'type': 'CURRENT'}, 'junk',
+        ]}),
+        RevolutAnswer([{'legId': 'not a wallet'}]),
+        RevolutAnswer({'message': 'Not found'}, 404),
+        RevolutAnswer(b'<html>', 404),
+        RevolutAnswer({}, 401),
+        RevolutAnswer(b'', 302),
+    ]
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        return answers.pop(0)
+
+    monkeypatch.setattr(sync_connectors.requests, 'get', fake_get)
+    assert sync_connectors.fetch_revolut_wallet(REVOLUT_SESSION) == {
+        'wallet_id': 'w-9', 'pockets': [{'id': 'p1', 'type': 'SAVINGS_EXTERNAL', 'currency': 'USD', 'balance': 12345}]}
+    assert [sync_connectors.fetch_revolut_wallet(REVOLUT_SESSION) for _ in range(5)] == [None] * 5
+    url, kwargs = calls[0]
+    assert url == 'https://app.revolut.com/api/retail/user/current/wallet'
+    assert kwargs['allow_redirects'] is False
+    assert (kwargs['headers']['cookie'], kwargs['headers']['x-device-id']) == ('token=secret', 'device-1')
+
+
+@pytest.mark.parametrize('payload, named', [
+    ([{'id': CUSTOM_CATEGORY.upper(), 'name': ' Coffee '}, {'id': 'groceries', 'name': 'Built in'},
+      {'id': UNNAMED_CATEGORY, 'name': ''}, 'junk'], {CUSTOM_CATEGORY: 'Coffee'}),
+    ({'total': 1, 'categories': [{'id': CUSTOM_CATEGORY, 'name': 'Coffee'}]}, {CUSTOM_CATEGORY: 'Coffee'}),
+    ({'message': 'Not found'}, {}),
+    ('nothing', {}),
+])
+def test_fetch_revolut_custom_categories_reads_names_or_nothing(monkeypatch, payload, named):
+    monkeypatch.setattr(sync_connectors.requests, 'get', lambda *a, **k: RevolutAnswer(payload))
+    assert sync_connectors.fetch_revolut_custom_categories(REVOLUT_SESSION) == named
+
+
+def test_fetch_revolut_custom_categories_never_fails(monkeypatch):
+    monkeypatch.setattr(sync_connectors.requests, 'get', lambda *a, **k: RevolutAnswer({}, 401))
+    assert sync_connectors.fetch_revolut_custom_categories(REVOLUT_SESSION) == {}
+
+
+def test_an_expired_revolut_session_says_to_log_in_again(monkeypatch):
+    monkeypatch.setattr(sync_connectors.requests, 'get', lambda *a, **k: RevolutAnswer({'code': 9039}))
+    with pytest.raises(SyncError, match='session expired') as excinfo:
+        sync_connectors.fetch_revolut_transactions(REVOLUT_SESSION, date.today())
+    assert excinfo.value.action == 'login'
+
+
+def test_revolut_window_only_reads_requests_to_revolut_itself():
+    api = 'https://app.revolut.com/api/retail/user/current/transactions/last'
+    assert sync_connectors.revolut_url_ids(f'{api}?count=50&walletId=w-1') == ('w-1', '')
+    assert sync_connectors.revolut_url_ids(f'{api}?internalPocketId=p-1') == ('', 'p-1')
+    for url in (
+        'https://evil.example/api/retail/user/current/wallet?walletId=w-1',
+        'https://app.revolut.com.evil.example/api/retail/user/current/wallet?walletId=w-1',
+        'https://evil.example/?next=app.revolut.com/api/&walletId=w-1',
+        'http://app.revolut.com/api/retail/user/current/wallet?walletId=w-1',
+        'https://app.revolut.com/start?walletId=w-1',
+    ):
+        assert sync_connectors.revolut_url_ids(url) == ('', '')
+        assert sync_connectors.revolut_api_path(url) is None
+        assert not sync_connectors.is_revolut_session_response(url, 200, {'x-device-id': 'd'})
+
+    logged_in = 'https://app.revolut.com/api/retail/user/current/wallet'
+    assert sync_connectors.is_revolut_session_response(logged_in, 200, {'x-device-id': 'd'})
+    assert not sync_connectors.is_revolut_session_response(logged_in, 401, {'x-device-id': 'd'})
+    assert not sync_connectors.is_revolut_session_response(logged_in, 200, {})
+    assert not sync_connectors.is_revolut_session_response('https://app.revolut.com/api/retail/signin', 200,
+                                                           {'x-device-id': 'd'})
+
+
+def test_revolut_paths_are_listed_without_ids_or_queries():
+    path = sync_connectors.revolut_api_path(
+        f'https://app.revolut.com/api/retail/pockets/{CUSTOM_CATEGORY}/statement/20260301?walletId=w-1')
+    assert path == '/api/retail/pockets/{id}/statement/{id}'
+
+
+def test_revolut_session_from_a_browser_request():
+    session = sync_connectors.revolut_session_from_headers({
+        ':authority': 'app.revolut.com', ':path': '/api/retail/user/current/wallet', 'Cookie': 'token=secret',
+        'X-Device-Id': 'device-1', 'accept-encoding': 'br, zstd', 'x-client-version': '100.0',
+    })
+    assert (session['cookie'], session['device_id']) == ('token=secret', 'device-1')
+    assert session['headers'] == {'x-device-id': 'device-1', 'x-client-version': '100.0'}
+    # Without a cookie header, the browser's cookie jar is used.
+    assert sync_connectors.revolut_session_from_headers({'x-device-id': 'd'}, 'a=1; b=2')['cookie'] == 'a=1; b=2'
+
+
+def test_the_revolut_window_needs_playwright_and_only_opens_once(monkeypatch, tmp_path):
+    assert sync_connectors._revolut_window_lock.acquire(blocking=False)
+    try:
+        with pytest.raises(SyncError, match='already open'):
+            sync_connectors.capture_revolut_session(str(tmp_path / 'profile'))
+    finally:
+        sync_connectors._revolut_window_lock.release()
+    assert not (tmp_path / 'profile').exists()
+
+    monkeypatch.setitem(__import__('sys').modules, 'playwright.sync_api', None)
+    with pytest.raises(SyncError, match='needs Playwright'):
+        sync_connectors.capture_revolut_session(str(tmp_path / 'profile'))
+
+
+# --- Revolut credit card in an account of its own ---------------------------------
+
+CARD = {'id': 'cred', 'type': 'CREDIT'}
+
+
+def revolut_card_csv():
+    """A card that bought 20.00 and 3.31, was repaid in full on the 27th from the
+    current account, then bought 9.99; a reverted purchase never counts."""
+    text, _ = sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('p1', -2000, 3, account=CARD, balance=-2000, merchant={'name': 'Cafe'}, category='restaurants'),
+        revolut_tx('p2', -331, 5, account=CARD, balance=-2331, type='ATM', description='Cash withdrawal'),
+        revolut_tx('gone', -5000, 6, account=CARD, balance=-2331, state='REVERTED'),
+        revolut_tx('pay', -2331, 27, id='rep-1', type='TRANSFER', description='To EUR', category='transfers',
+                   account={'id': 'cur', 'type': 'CURRENT'}),
+        revolut_tx('card', 2331, 27, id='rep-1', type='TRANSFER', description='From EUR', category='transfers',
+                   account=CARD, balance=0),
+        revolut_tx('p3', -999, 28, account=CARD, balance=-999, merchant={'name': 'Shop'}),
+    ], {})
+    return text
+
+
+def card_settings(db, user_id, **extra):
+    cash_id = make_account(db, user_id, 'Revolut EUR')
+    card_id = make_account(db, user_id, 'Revolut card', account_type='credit')
+    return cash_id, card_id, {'currency_accounts': {'EUR': cash_id}, 'enabled_currencies': ['EUR'],
+                              'credit_account_id': card_id, **extra}
+
+
+def peers(db):
+    return {row['id_transaction']: row['peer'] for row in db.execute(
+        """SELECT t.id_transaction, p.id_transaction AS peer FROM transactions t
+           LEFT JOIN transactions p ON p.id = t.transfer_peer_id""")}
+
+
+def test_revolut_card_purchases_are_booked_in_its_own_account(db, user_id):
+    write_source_file('revolut', '2026_03_29_sync.csv', revolut_card_csv())
+    cash_id, card_id, settings = card_settings(db, user_id)
+    # Until now, without a card account: the repayment was the card's spending.
+    import_with_settings(db, user_id, 'revolut', {**settings, 'credit_account_id': None})
+    assert transaction_rows(db) == [('rev_pay', cash_id, 'expense', 23.31)]
+
+    plan = ft.build_bank_import_plan(db, user_id, 'revolut', dict(settings))
+    assert {key: plan['card_plan'][key] for key in ('count', 'repayments', 'opening', 'balance')} == {
+        'count': 4, 'repayments': 1, 'opening': Decimal('0.00'), 'balance': Decimal('-9.99')}
+    result = import_with_settings(db, user_id, 'revolut', dict(settings))
+
+    assert result['imported'] == 4
+    assert transaction_rows(db) == [
+        ('rev_card', card_id, 'transfer', 23.31),
+        ('rev_p1', card_id, 'expense', 20.0),
+        ('rev_p2', card_id, 'expense', 3.31),
+        ('rev_p3', card_id, 'expense', 9.99),
+        # The repayment already booked as spending is now the transfer that paid the card.
+        ('rev_pay', cash_id, 'transfer', -23.31),
+    ]
+    assert (peers(db)['rev_pay'], peers(db)['rev_card']) == ('rev_card', 'rev_pay')
+    assert db.execute("SELECT payee FROM transactions WHERE id_transaction = 'rev_p1'").fetchone()[0] == 'Cafe'
+    # The card owes what Revolut says, and the cash account paid 23.31 either way.
+    assert ft.get_account_current_balance(db, user_id, card_id) == pytest.approx(-9.99)
+    assert ft.get_account_current_balance(db, user_id, cash_id) == pytest.approx(-23.31)
+    assert any('the account stands at' in message and 'as Revolut says' in message
+               for message, _ in ft.bank_import_result_messages('revolut', result))
+
+    again = import_with_settings(db, user_id, 'revolut', dict(settings))
+    assert (again['imported'], again['updated'], again['card_repayments_linked']) == (0, 5, 0)
+
+
+def test_revolut_card_repayment_booked_by_the_bank_feed_becomes_the_transfer(db, user_id):
+    write_source_file('revolut', '2026_03_29_sync.csv', revolut_card_csv())
+    cash_id, card_id, settings = card_settings(db, user_id)
+    # The bank feed books Revolut's cash: the wallet's own repayment leg is skipped,
+    # and the feed's row (a day later, as spending) is the one that paid the card.
+    save_setting(db, user_id, 'enable_banking.revolut_bank', CONSENT)
+    save_setting(db, user_id, 'bank_import.revolut_bank',
+                 {'currency_accounts': {f'{IBAN_A} EUR': cash_id}, 'from_date': '2026-03-01'})
+    db.execute(
+        """INSERT INTO transactions (user_id, account_id, transaction_type, amount, description, payee, date, id_transaction)
+           VALUES (?, ?, 'expense', 23.31, 'Pago tarjeta', '', '2026-03-28', 'rvb_x1'),
+                  (?, ?, 'expense', 23.31, 'Something else', '', '2026-03-10', 'rvb_x2')""",
+        (user_id, cash_id, user_id, cash_id))
+    db.commit()
+
+    result = import_with_settings(db, user_id, 'revolut', dict(settings))
+
+    assert result['card_repayments_linked'] == 1
+    rows = {row[0]: row[1:] for row in transaction_rows(db)}
+    assert 'rev_pay' not in rows
+    assert rows['rvb_x1'] == (cash_id, 'transfer', -23.31)
+    assert rows['rvb_x2'] == (cash_id, 'expense', 23.31)  # same amount, too far from the repayment
+    assert peers(db)['rev_card'] == 'rvb_x1'
+
+
+def test_a_revolut_card_repayment_arriving_later_in_the_bank_feed_is_linked_then(db, user_id):
+    write_source_file('revolut', '2026_03_29_sync.csv', revolut_card_csv())
+    cash_id, card_id, settings = card_settings(db, user_id)
+    save_setting(db, user_id, 'enable_banking.revolut_bank', CONSENT)
+    bank_settings = {'currency_accounts': {f'{IBAN_A} EUR': cash_id}, 'enabled_currencies': [f'{IBAN_A} EUR'],
+                     'from_date': '2026-03-01'}
+    save_setting(db, user_id, 'bank_import.revolut_bank', bank_settings)
+    import_with_settings(db, user_id, 'revolut', dict(settings))
+    assert peers(db)['rev_card'] is None
+
+    write_source_file('revolut_bank', '2026_03_30_api.csv', open_banking_csv(
+        (eb_account('uid-a', IBAN_A), [eb_transaction('r1', '23.31', 'DBIT', booking_date='2026-03-28')])))
+    result = import_with_settings(db, user_id, 'revolut_bank', dict(bank_settings))
+
+    assert result['card_repayments_linked'] == 1
+    paid = peers(db)['rev_card']
+    assert paid.startswith('rvb_')
+    assert dict((row[0], row[2:]) for row in transaction_rows(db))[paid] == ('transfer', -23.31)
+
+
+def test_revolut_card_from_a_date_opens_with_what_it_owed(db, user_id):
+    write_source_file('revolut', '2026_03_29_sync.csv', revolut_card_csv())
+    cash_id, card_id, settings = card_settings(db, user_id, credit_from_date='2026-03-28')
+    import_with_settings(db, user_id, 'revolut', {**settings, 'credit_account_id': None})
+
+    result = import_with_settings(db, user_id, 'revolut', dict(settings))
+
+    # Earlier purchases were spending through their repayment, which stays an expense.
+    assert transaction_rows(db) == [('rev_p3', card_id, 'expense', 9.99), ('rev_pay', cash_id, 'expense', 23.31)]
+    assert result['card_repayments_linked'] == 0
+    assert ft.get_account_current_balance(db, user_id, card_id) == pytest.approx(-9.99)
+
+    # Starting between a purchase and its repayment: the card account opens owing it.
+    other_cash, other_card, _ = None, make_account(db, user_id, 'Card from the 10th', account_type='credit'), None
+    import_with_settings(db, user_id, 'revolut', {**settings, 'credit_account_id': other_card,
+                                                  'credit_from_date': '2026-03-10'})
+    assert db.execute('SELECT opening_balance FROM accounts WHERE id = ?', (other_card,)).fetchone()[0] == -23.31
+    assert ft.get_account_current_balance(db, user_id, other_card) == pytest.approx(-9.99)
+
+
+def test_a_revolut_card_repayment_split_by_hand_stays_split(db, user_id):
+    write_source_file('revolut', '2026_03_29_sync.csv', revolut_card_csv())
+    cash_id, card_id, settings = card_settings(db, user_id)
+    import_with_settings(db, user_id, 'revolut', dict(settings))
+    db.execute("UPDATE transactions SET transfer_peer_id = NULL WHERE id_transaction IN ('rev_pay', 'rev_card')")
+    db.commit()
+    assert import_with_settings(db, user_id, 'revolut', dict(settings))['card_repayments_linked'] == 0
+    assert peers(db)['rev_card'] is None
+
+
+def test_revolut_card_account_must_be_its_own_and_shows_on_the_import_page(client, db, user_id):
+    write_source_file('revolut', '2026_03_29_sync.csv', revolut_card_csv())
+    cash_id, card_id, settings = card_settings(db, user_id)
+    assert ft.validate_bank_import_settings(db, user_id, 'revolut', {**settings, 'credit_account_id': cash_id}) \
+        == 'Pick an account of its own for the credit card.'
+    assert ft.validate_bank_import_settings(db, user_id, 'revolut', {**settings, 'credit_account_id': 999999}) \
+        == 'Invalid account selected.'
+
+    page = page_text(client.post('/import/bank/preview', data={
+        'source': 'revolut', 'currencies': ['EUR'], 'enabled_EUR': 'on', 'account_EUR': cash_id,
+        'credit_account_id': card_id}))
+    assert 'Credit card account (optional)' in page
+    assert 'Credit card → Revolut card:' in page and '4 rows, 1 of them repayments' in page
+    assert 'Revolut says the card stands at' in page
+    # Other sources have no card to map.
+    assert page.count('name="credit_account_id"') == 1
+
+
+def test_a_revolut_card_refund_is_an_internal_transfer(db, user_id):
+    # A refund to the card is neither income nor a repayment: an unlinked transfer in
+    # the card's account, never paired with spending of the same amount elsewhere.
+    text, _ = sync_connectors.revolut_transactions_to_csv([
+        revolut_tx('p1', -2000, 3, account=CARD, balance=-2000, merchant={'name': 'Shop'}, category='shopping'),
+        revolut_tx('back', 2000, 4, account=CARD, balance=0, type='CARD_REFUND', merchant={'name': 'Shop'},
+                   category='shopping'),
+        revolut_tx('fee-back', 80, 5, account=CARD, balance=80, type='REFUND', description='Fee refund'),
+        revolut_tx('other', -2000, 4, account={'id': 'cur', 'type': 'CURRENT'}, merchant={'name': 'Elsewhere'}),
+    ], {})
+    write_source_file('revolut', '2026_03_29_sync.csv', text)
+    cash_id, card_id, settings = card_settings(db, user_id)
+    db.execute("INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Transferencia interna', 'transfer')",
+               (user_id,))
+    db.commit()
+
+    result = import_with_settings(db, user_id, 'revolut', dict(settings))
+
+    assert result['card_repayments_linked'] == 0
+    assert transaction_rows(db) == [
+        ('rev_back', card_id, 'transfer', 20.0),
+        ('rev_fee-back', card_id, 'transfer', 0.8),
+        ('rev_other', cash_id, 'expense', 20.0),
+        ('rev_p1', card_id, 'expense', 20.0),
+    ]
+    assert peers(db)['rev_back'] is None and peers(db)['rev_other'] is None
+    assert [row[0] for row in db.execute(
+        """SELECT c.name FROM transactions t JOIN categories c ON c.id = t.category_id
+           WHERE t.id_transaction IN ('rev_back', 'rev_fee-back')""")] == ['Transferencia interna'] * 2
+    assert ft.get_account_current_balance(db, user_id, card_id) == pytest.approx(0.8)

@@ -22,7 +22,7 @@ WORKDIR /app
 # Runtime dependencies from uv.lock into /app/.venv, on the image's Python
 # (.python-version is left out: it pins the local dev interpreter).
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev
+RUN uv sync --locked --no-default-groups
 
 COPY app.py sync_connectors.py ./
 COPY templates/ templates/

@@ -17,6 +17,9 @@ dependencies = [
 ]
 
 [dependency-groups]
+browser = [
+    "playwright>=1.65.0",
+]
 dev = [
     "pytest>=8.0",
     "ruff>=0.5",
@@ -25,3 +28,6 @@ dev = [
 [tool.uv]
 # An app run from the checkout (`uv run python app.py`), not an installable package.
 package = false
+# `browser` (Playwright, for the Sync page's Revolut login window) is installed by a plain
+# `uv sync`; the Docker image leaves it out (--no-default-groups): it has no display.
+default-groups = ["dev", "browser"]

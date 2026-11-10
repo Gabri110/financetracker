@@ -13,6 +13,7 @@ import traceback
 import shutil
 import zipfile
 import importlib
+import importlib.util
 import pathlib
 import unicodedata
 from decimal import Decimal, InvalidOperation
@@ -217,6 +218,8 @@ BANK_IMPORT_SOURCES = {
         # charges (imported from the statements) would be double-counted.
         # Money sent to MyInvestor is an internal transfer.
         'default_transfer_patterns': ['Iberia Cards', 'MyInvestor'],
+        # Its credit card can be mapped to an account of its own (see parse_revolut_csv).
+        'credit_card': True,
     },
     'trade_republic': {
         'label': 'Trade Republic',
@@ -308,9 +311,25 @@ BANK_IMPORT_SOURCES = {
         'archived': True,
     },
 }
+# With the card mapped to an account of its own (the import setting
+# credit_account_id), the card pocket's rows are booked there instead (its
+# purchases, which the Sync page fetches on their own) and a repayment is a
+# transfer into that account. Without one:
 # A Revolut credit card repayment, booked as the card's spending (its purchases
 # are not in the export).
 REVOLUT_CREDIT_REPAYMENT_TEXT = 'Revolut credit card repayment'
+# A fund pocket's own feed (not the wallet's) lists each day's return as a row in
+# the pocket with no other leg. It is return, not money put in: it only moves the
+# holding's value (the pocket's balance on that row).
+REVOLUT_FUND_RETURN_PREFIXES = ('Interest earned',)
+# Money coming back to the credit card that is no repayment: booked in the card's
+# account as a transfer (an internal transfer), neither income nor less spending.
+REVOLUT_CARD_REFUND_TYPES = ('CARD_REFUND', 'REFUND')
+# Moves between a savings pocket and Revolut's internal wallet that buys and sells
+# the fund's units ("Savings vault topup prefunding wallet" / "... withdrawal from
+# prefunding wallet"): the fund's own side of a move whose pocket legs are already
+# there, so neither cash nor a deposit.
+REVOLUT_FUND_INTERNAL_TEXT = 'prefunding wallet'
 # Holding a Revolut money-market fund pocket (account_type SAVINGS_EXTERNAL) is
 # imported into, one per currency, when the Revolut import creates investments.
 REVOLUT_FUND_HOLDING_NAME = 'Fondos Monetarios Flexibles {currency}'
@@ -4844,6 +4863,48 @@ def parse_bank_export_date(value):
     return ''
 
 
+def revolut_card_row(row, leg_id):
+    """A completed row of Revolut's credit card pocket as a row of the card's own
+    account: a purchase, cash withdrawal or fee is an expense, and a refund
+    (REVOLUT_CARD_REFUND_TYPES) or a repayment (the pocket's leg of the TRANSFER
+    from the current account) a transfer in. `balance` is what the card owes after
+    it (negative). None when the row has no date or amount."""
+    date = (
+        parse_bank_export_date(row.get('completedDate'))
+        or parse_bank_export_date(row.get('startedDate'))
+        or parse_bank_export_date(row.get('createdDate'))
+    )
+    try:
+        raw_amount = (row.get('amountWithCharges') or '').strip() or (row.get('amount') or '').strip() or '0'
+        amount = (Decimal(raw_amount) / Decimal('100')).quantize(Decimal('0.01'))
+        balance = (Decimal((row.get('balance') or '').strip()) / 100).quantize(Decimal('0.01')) \
+            if (row.get('balance') or '').strip() else None
+    except InvalidOperation:
+        return None
+    if not date or not amount:
+        return None
+    row_type = (row.get('type') or '').strip().upper()
+    repayment = row_type == 'TRANSFER'
+    refund = row_type in REVOLUT_CARD_REFUND_TYPES and amount > 0
+    description = (row.get('description') or '').strip()
+    return {
+        'id_transaction': f'rev_{leg_id}',
+        'legacy_id': None,
+        'date': date,
+        'datetime': (row.get('completedDate') or row.get('startedDate') or '').strip(),
+        'amount': amount,
+        'transaction_type': 'transfer' if repayment or refund else 'income' if amount > 0 else 'expense',
+        'currency': normalize_currency(row.get('currency')),
+        # A transfer takes the internal-transfer category (upsert_bank_transactions).
+        'category_text': '' if repayment or refund
+        else (row.get('category') or '').strip() or (row.get('merchant_category') or '').strip(),
+        'description': REVOLUT_CREDIT_REPAYMENT_TEXT if repayment else description,
+        'payee': 'Revolut' if repayment else (row.get('merchant_name') or '').strip(),
+        'card_repayment': repayment,
+        'balance': balance,
+    }
+
+
 def parse_revolut_csv(csv_text):
     """Parse a raw Revolut export (all currencies/sub-accounts) into normalized rows."""
     # Revolut exports are always comma-delimited; descriptions may contain ';',
@@ -4881,25 +4942,55 @@ def parse_revolut_csv(csv_text):
     # fund) that are still typed SAVINGS: those are told apart by the fund's name on
     # their transfers. Where a currency has a SAVINGS_EXTERNAL pocket, its SAVINGS
     # one is the vault that pocket replaced (whose balance the holding's opening
-    # deposit already carries), so it stays cash.
+    # deposit already carries), so it stays cash. A SAVINGS_EXTERNAL pocket that
+    # only shows daily returns has not taken any movement over: the SAVINGS pocket
+    # of its currency is still the fund's (its moves are the holding's operations).
     def pocket_type(row):
         return (row.get('account_type') or '').strip().upper()
 
+    def fund_return(row):
+        return (row.get('description') or '').strip().startswith(REVOLUT_FUND_RETURN_PREFIXES)
+
     external_currencies = {normalize_currency(row.get('currency')) for row in completed_rows
-                           if pocket_type(row) == 'SAVINGS_EXTERNAL'}
+                           if pocket_type(row) == 'SAVINGS_EXTERNAL' and not fund_return(row)}
     savings_fund_pockets = {
         (row.get('account_id') or '').strip() for row in completed_rows
         if pocket_type(row) == 'SAVINGS' and normalize_currency(row.get('currency')) not in external_currencies
         and any(name in (row.get('description') or '') for name in REVOLUT_FUND_POCKET_NAMES)
     }
 
+    # The pockets a sync fetches on their own (revolut_sync_pockets): the fund
+    # pockets with their newest day in this file, and the credit card.
+    pockets = {}
+    for row in completed_rows:
+        pocket_id = (row.get('account_id') or '').strip()
+        if not pocket_id:
+            continue
+        if pocket_type(row) == 'CREDIT':
+            pockets.setdefault(pocket_id, {'kind': 'credit', 'currency': normalize_currency(row.get('currency'))})
+        elif pocket_type(row) == 'SAVINGS_EXTERNAL' or pocket_id in savings_fund_pockets:
+            pocket = pockets.setdefault(
+                pocket_id, {'kind': 'fund', 'currency': normalize_currency(row.get('currency')), 'last_date': ''})
+            row_date = (parse_bank_export_date(row.get('completedDate'))
+                        or parse_bank_export_date(row.get('startedDate')) or '')
+            pocket['last_date'] = max(pocket['last_date'], row_date)
+
     rows = []
     investment_rows = []
+    card_rows = []
     for row in completed_rows:
         raw_id = (row.get('id') or '').strip()
         leg_id = (row.get('legId') or '').strip() or raw_id
         if (row.get('account_type') or '').strip().upper() == 'CREDIT':
+            # Left out of the cash rows; build_bank_import_plan books them in the
+            # card's own account when one is mapped.
             skipped['CREDIT_CARD_POCKET'] += 1
+            card_row = revolut_card_row(row, leg_id)
+            if card_row:
+                card_rows.append(card_row)
+            continue
+        if pocket_type(row).startswith('SAVINGS') and REVOLUT_FUND_INTERNAL_TEXT in (row.get('description') or '').lower():
+            skipped['FUND_INTERNAL'] += 1
             continue
 
         date = (
@@ -4941,6 +5032,7 @@ def parse_revolut_csv(csv_text):
                 'category_text': '',
                 'description': REVOLUT_CREDIT_REPAYMENT_TEXT,
                 'payee': 'Revolut',
+                'card_repayment': True,
             })
             continue
 
@@ -4972,7 +5064,7 @@ def parse_revolut_csv(csv_text):
                     'id_transaction': f'rev_{leg_id}',
                     'date': date,
                     'datetime': (row.get('completedDate') or row.get('startedDate') or '').strip(),
-                    'operation': 'DEPOSIT' if amount > 0 else 'WITHDRAWAL',
+                    'operation': 'RETURN' if amount > 0 and fund_return(row) else 'DEPOSIT' if amount > 0 else 'WITHDRAWAL',
                     'amount': abs(amount),
                     'balance': balance,
                     'currency': currency,
@@ -4994,7 +5086,8 @@ def parse_revolut_csv(csv_text):
             'fund_pocket': fund_pocket,
         })
 
-    return {'rows': rows, 'investment_rows': investment_rows, 'skipped': dict(skipped)}
+    return {'rows': rows, 'investment_rows': investment_rows, 'skipped': dict(skipped), 'pockets': pockets,
+            'card_rows': card_rows}
 
 
 def parse_trade_republic_csv(csv_text):
@@ -5982,6 +6075,7 @@ def load_bank_source_rows(source):
 
     merged_rows = {}
     merged_investments = {}
+    merged_cards = {}
     skipped = defaultdict(int)
     file_summaries = []
     duplicate_count = 0
@@ -6002,6 +6096,8 @@ def load_bank_source_rows(source):
             merged_rows[row['id_transaction']] = row
         for inv_row in parsed['investment_rows']:
             merged_investments[inv_row['id_transaction']] = inv_row
+        for card_row in parsed.get('card_rows', []):
+            merged_cards[card_row['id_transaction']] = card_row
 
         file_summaries.append({'name': name, 'row_count': len(parsed['rows'])})
 
@@ -6009,6 +6105,7 @@ def load_bank_source_rows(source):
         'files': file_summaries,
         'rows': sorted(merged_rows.values(), key=lambda row: (row['date'], row['id_transaction'])),
         'investment_rows': sorted(merged_investments.values(), key=lambda row: (row['date'], row['id_transaction'])),
+        'card_rows': sorted(merged_cards.values(), key=lambda row: (row['date'], row['datetime'], row['id_transaction'])),
         'skipped': dict(skipped),
         'cross_file_duplicates': duplicate_count,
     }
@@ -6150,11 +6247,17 @@ def build_bank_import_plan(db, user_id, source, settings):
         config['investments'] and settings.get('create_investments') and settings.get('investment_account_id')
     )
     fund_rows_moved = 0
+    # Revolut's credit card, once mapped to an account of its own: its pocket's rows
+    # are booked there and its repayments become transfers (from credit_from_date).
+    card_account = accounts.get(settings.get('credit_account_id')) if config.get('credit_card') else None
+    card_from = max(from_date, settings.get('credit_from_date') or '')
 
     for row in data['rows']:
         if funds_to_holdings and row.get('fund_pocket'):
             fund_rows_moved += 1
             continue
+        if row.get('card_repayment') and card_account and row['date'] >= card_from:
+            row = {**row, 'transaction_type': 'transfer'}
         if bank_feed_from and row['date'] >= bank_feed_from and not row.get('fund_pocket'):
             # The bank feed brings Revolut's cash from its cut-over date.
             skipped_bank_feed += 1
@@ -6224,6 +6327,25 @@ def build_bank_import_plan(db, user_id, source, settings):
             prepared_row['category_text'] = config['default_category']
         prepared.append(prepared_row)
 
+    card_plan = None
+    if card_account:
+        card_rows = [
+            row for row in data.get('card_rows', [])
+            if row['date'] >= card_from and row['currency'] == normalize_currency(card_account['currency'])
+        ]
+        prepared.extend({**row, 'account_id': card_account['id']} for row in card_rows)
+        first = card_rows[0] if card_rows else None
+        card_plan = {
+            'account_id': card_account['id'],
+            'account_name': card_account['name'],
+            'currency': normalize_currency(card_account['currency']),
+            'count': len(card_rows),
+            'repayments': sum(1 for row in card_rows if row['card_repayment']),
+            # What the card owed before its first row here, and after its last.
+            'opening': first['balance'] - first['amount'] if first and first['balance'] is not None else None,
+            'balance': card_rows[-1]['balance'] if card_rows else None,
+        }
+
     if source == 'revolut_bank' and from_date:
         # On the cut-over day the wallet sync may have booked some rows already.
         before = len(prepared)
@@ -6276,7 +6398,9 @@ def build_bank_import_plan(db, user_id, source, settings):
                 (user_id, investment_account_id),
             ).fetchall() if row['isin']
         }
-        new_rows = [row for row in investment_rows if row['id_transaction'] not in existing_ops]
+        # A fund's daily return (RETURN) is never an operation: it only sets a valuation.
+        operation_rows = [row for row in investment_rows if row['operation'] != 'RETURN']
+        new_rows = [row for row in operation_rows if row['id_transaction'] not in existing_ops]
         investment_account = accounts.get(investment_account_id)
         if source in ('revolut', 'revolut_bank'):
             existing_names = {
@@ -6296,7 +6420,7 @@ def build_bank_import_plan(db, user_id, source, settings):
             'account_name': investment_account['name'] if investment_account else None,
             'rows': investment_rows,
             'new_count': len(new_rows),
-            'existing_count': len(investment_rows) - len(new_rows),
+            'existing_count': len(operation_rows) - len(new_rows),
             'new_holdings': new_holdings,
             'fund_rows_moved': fund_rows_moved,
         }
@@ -6317,6 +6441,7 @@ def build_bank_import_plan(db, user_id, source, settings):
         'pattern_transfers': pattern_transfers,
         'legacy_matches': legacy_matches,
         'investment_plan': investment_plan,
+        'card_plan': card_plan,
         'samples': samples,
     }
 
@@ -6491,7 +6616,9 @@ def import_revolut_fund_ops(db, user_id, investment_account_id, fund_rows):
     """Book Revolut money-market fund movements on one Money Market Fund holding per
     currency: each new movement is a deposit or withdrawal, and the pocket's balance
     after a day's last movement is that day's valuation, so the returns earned
-    between movements show up. The first movement of a holding also books what the
+    between movements show up. A RETURN row (a day's return listed by the pocket's
+    own feed) is no operation: only its balance counts, as that day's valuation.
+    The first movement of a holding also books what the
     pocket held before it as an opening deposit. Idempotent by id_transaction (and
     one valuation per day). Returns (created, skipped, holdings_created)."""
     created = skipped = holdings_created = 0
@@ -6553,7 +6680,7 @@ def import_revolut_fund_ops(db, user_id, investment_account_id, fund_rows):
         first = rows[0]
         opening = Decimal(0)
         if first['balance'] is not None:
-            opening = first['balance'] - (first['amount'] if first['operation'] == 'DEPOSIT' else -first['amount'])
+            opening = first['balance'] - (-first['amount'] if first['operation'] == 'WITHDRAWAL' else first['amount'])
         opening_id = f"{first['id_transaction']}_opening"
         if not has_history and opening > 0 and opening_id not in existing_ops:
             book(opening_id, 'deposit', opening, first['date'], 'Revolut fund balance before its first exported movement')
@@ -6583,7 +6710,9 @@ def import_revolut_fund_ops(db, user_id, investment_account_id, fund_rows):
 
         last_of_day = {row['date']: row['id_transaction'] for row in rows}
         for row in rows:
-            if row['id_transaction'] in existing_ops or booked_by_other_feed(row):
+            if row['operation'] == 'RETURN':
+                pass
+            elif row['id_transaction'] in existing_ops or booked_by_other_feed(row):
                 skipped += 1
             else:
                 book(row['id_transaction'], 'deposit' if row['operation'] == 'DEPOSIT' else 'withdrawal',
@@ -6818,6 +6947,9 @@ def parse_bank_import_settings_from_form(source):
     if config['investments']:
         settings['investment_account_id'] = form.get('investment_account_id', type=int)
         settings['create_investments'] = form.get('create_investments') == 'on'
+    if config.get('credit_card'):
+        settings['credit_account_id'] = form.get('credit_account_id', type=int)
+        settings['credit_from_date'] = (form.get('credit_from_date') or '').strip() or None
     return settings
 
 
@@ -6866,6 +6998,22 @@ def validate_bank_import_settings(db, user_id, source, settings):
                 return 'Invalid investment account selected.'
     else:
         settings['create_investments'] = False
+    if config.get('credit_card'):
+        try:
+            settings['credit_account_id'] = int(settings.get('credit_account_id') or 0) or None
+        except (TypeError, ValueError):
+            return 'Invalid credit card account selected.'
+        if settings['credit_account_id'] in account_ids:
+            return 'Pick an account of its own for the credit card.'
+        if settings['credit_account_id']:
+            account_ids.add(settings['credit_account_id'])
+        if settings.get('credit_from_date'):
+            try:
+                settings['credit_from_date'] = parse_import_date(settings['credit_from_date'])
+            except ValueError:
+                return 'Invalid credit card from date.'
+        else:
+            settings['credit_from_date'] = None
 
     if account_ids:
         placeholders = ','.join('?' for _ in account_ids)
@@ -6909,6 +7057,7 @@ def build_bank_import_context(db, user_id):
             'extensions': config['extensions'],
             'multi_currency': config['multi_currency'],
             'investments': config['investments'],
+            'credit_card': config.get('credit_card', False),
             'investments_default': config.get('investments_default', True),
             'investments_label': config.get(
                 'investments_label', 'Also create investment operations (settled BUY rows with shares & price)'),
@@ -7056,6 +7205,13 @@ def run_bank_import(db, user_id, source, settings):
     and commit. Shared by the confirm step and the Sync page. Raises ValueError
     when the source files can't be read."""
     plan = build_bank_import_plan(db, user_id, source, settings)
+    last_id = db.execute('SELECT COALESCE(MAX(id), 0) FROM transactions WHERE user_id = ?', (user_id,)).fetchone()[0]
+    card = plan.get('card_plan')
+    if card and card['opening'] and not db.execute(
+            'SELECT 1 FROM transactions WHERE user_id = ? AND account_id = ? LIMIT 1', (user_id, card['account_id'])).fetchone():
+        # The card's first import starting part-way: what it owed before its first row.
+        db.execute('UPDATE accounts SET opening_balance = ? WHERE id = ? AND user_id = ? AND opening_balance = 0',
+                   (float(card['opening']), card['account_id'], user_id))
     imported, updated, migrated, errors = upsert_bank_transactions(db, user_id, plan['rows'])
     bank_feed_categorized = categorize_bank_feed_from_wallet(db, user_id, plan['wallet_cash_rows']) \
         if plan['wallet_cash_rows'] else 0
@@ -7091,6 +7247,9 @@ def run_bank_import(db, user_id, source, settings):
         )
 
     set_user_setting(db, user_id, f'bank_import.{source}', settings)
+    # After the settings are saved: it reads the card and cash accounts from them.
+    card_repayments_linked = link_revolut_card_repayments(db, user_id, last_id) \
+        if source in ('revolut', 'revolut_bank') else 0
     record_files_imported(db, user_id, source)
     db.commit()
     return {
@@ -7104,7 +7263,67 @@ def run_bank_import(db, user_id, source, settings):
         'holdings_created': holdings_created,
         'ops_unapplied': ops_unapplied,
         'bank_feed_categorized': bank_feed_categorized,
+        'card_repayments_linked': card_repayments_linked,
+        'card': card and {
+            'account_name': card['account_name'], 'currency': card['currency'],
+            'count': card['count'], 'expected_balance': card['balance'],
+            'balance': get_account_current_balance(db, user_id, card['account_id']),
+        },
     }
+
+
+def link_revolut_card_repayments(db, user_id, new_after_id):
+    """With Revolut's credit card mapped to an account, a repayment is a transfer
+    from the current account into the card's: link each unlinked repayment leg in
+    the card account to the row that paid it, booked until then as spending by the
+    wallet sync ("Revolut credit card repayment") or the bank feed (the opposite
+    amount in a Revolut cash account, at most OWN_TRANSFER_WINDOW_DAYS apart), and
+    make that row a transfer. One of the two must be new in this import (id above
+    `new_after_id`), so a pair split by hand stays split. Returns the pairs linked."""
+    settings = get_user_setting(db, user_id, 'bank_import.revolut', None) or {}
+    card_account_id = settings.get('credit_account_id')
+    cash_account_ids = {
+        account_id
+        for key in ('bank_import.revolut', 'bank_import.revolut_bank')
+        for account_id in ((get_user_setting(db, user_id, key, None) or {}).get('currency_accounts') or {}).values()
+    } - {card_account_id}
+    if not card_account_id or not cash_account_ids:
+        return 0
+    internal_transfer = db.execute(
+        """SELECT id FROM categories WHERE user_id = ? AND category_type = 'transfer'
+           AND lower(name) = 'transferencia interna'""", (user_id,)).fetchone()
+    marks = ','.join('?' for _ in cash_account_ids)
+    linked = 0
+    for leg in db.execute(
+        """SELECT t.id, t.amount, t.date, a.currency FROM transactions t JOIN accounts a ON a.id = t.account_id
+           WHERE t.user_id = ? AND t.account_id = ? AND t.transaction_type = 'transfer'
+             AND t.transfer_peer_id IS NULL AND t.amount > 0 AND t.description = ? ORDER BY t.date, t.id""",
+        (user_id, card_account_id, REVOLUT_CREDIT_REPAYMENT_TEXT),
+    ).fetchall():
+        payment = db.execute(
+            f"""SELECT t.id FROM transactions t JOIN accounts a ON a.id = t.account_id AND a.currency = ?
+                WHERE t.user_id = ? AND t.account_id IN ({marks}) AND t.transfer_peer_id IS NULL
+                  AND ((t.transaction_type = 'expense' AND round(t.amount, 2) = round(?, 2))
+                       OR (t.transaction_type = 'transfer' AND round(t.amount, 2) = round(-?, 2)))
+                  AND abs(julianday(t.date) - julianday(?)) <= ?
+                  AND (t.id > ? OR ? > ?)
+                ORDER BY t.description = ? DESC, abs(julianday(t.date) - julianday(?)), t.id LIMIT 1""",
+            (leg['currency'], user_id, *cash_account_ids, leg['amount'], leg['amount'], leg['date'],
+             OWN_TRANSFER_WINDOW_DAYS, new_after_id, leg['id'], new_after_id,
+             REVOLUT_CREDIT_REPAYMENT_TEXT, leg['date']),
+        ).fetchone()
+        if not payment:
+            continue
+        db.execute(
+            """UPDATE transactions SET transaction_type = 'transfer', amount = ?,
+                      category_id = COALESCE(?, category_id), transfer_peer_id = ?
+               WHERE id = ? AND user_id = ?""",
+            (-leg['amount'], internal_transfer['id'] if internal_transfer else None, leg['id'], payment['id'], user_id),
+        )
+        db.execute('UPDATE transactions SET transfer_peer_id = ? WHERE id = ? AND user_id = ?',
+                   (payment['id'], leg['id'], user_id))
+        linked += 1
+    return linked
 
 
 def bank_import_result_messages(source, result):
@@ -7132,6 +7351,20 @@ def bank_import_result_messages(source, result):
             + '.',
             'success' if result['ops_created'] or not result['ops_skipped'] else 'info',
         ))
+    card = result.get('card')
+    if card and card['count']:
+        matches = card['expected_balance'] is None or abs(Decimal(str(card['balance'])) - card['expected_balance']) < Decimal('0.005')
+        messages.append((
+            f"Revolut credit card → {card['account_name']}: {card['count']} rows"
+            + (f", {result['card_repayments_linked']} repayments linked as transfers" if result.get('card_repayments_linked') else '')
+            + f"; the account stands at {format_currency(card['balance'], card['currency'])}"
+            + ('.' if card['expected_balance'] is None else ', as Revolut says.' if matches
+               else f", but Revolut says {format_currency(card['expected_balance'], card['currency'])}."),
+            'success' if matches else 'warning',
+        ))
+    elif result.get('card_repayments_linked'):
+        messages.append((
+            f"{label}: linked {result['card_repayments_linked']} credit card repayments as transfers.", 'success'))
     errors = result['errors']
     if errors and len(errors) <= 5:
         messages.extend((error_message, 'danger') for error_message in errors)
@@ -7349,20 +7582,249 @@ def import_synced_source(db, user_id, source, filename, extra=None):
     return bank_import_result_messages(source, result)
 
 
-def sync_revolut(db, user_id, curl_text):
-    revolut_session = sync_connectors.parse_revolut_curl(curl_text)
-    since = sync_fetch_start(db, user_id, 'rev', 730)
-    transactions = sync_connectors.fetch_revolut_transactions(revolut_session, since)
+# The dedicated browser profile of the Revolut login window (next to the secret
+# key, gitignored). Its cookies are cleared after every sync.
+REVOLUT_PROFILE_DIR = os.path.join(app.instance_path, 'revolut_browser')
+REVOLUT_FIRST_FETCH_DAYS = 730
+
+
+def revolut_browser_available():
+    """Whether "Log in and sync" can open a window (Playwright is installed;
+    the Docker image leaves it out)."""
+    return importlib.util.find_spec('playwright') is not None
+
+
+def revolut_pockets_on_file():
+    """{pocket id: {'kind': 'fund'|'credit', 'currency', 'last_date'}} of the fund
+    and credit card pockets in the Revolut files already fetched, so a pocket once
+    synced is fetched again without anyone naming it."""
+    pockets = {}
+    folder = BANK_IMPORT_SOURCES['revolut']['folder']
+    for name in list_bank_import_files('revolut'):
+        try:
+            parsed = parse_bank_file('revolut', os.path.join(folder, name))
+        except Exception:
+            continue  # the import reports an unreadable file
+        for pocket_id, found in (parsed.get('pockets') or {}).items():
+            known = pockets.setdefault(pocket_id, dict(found))
+            if found.get('last_date', '') > known.get('last_date', ''):
+                known['last_date'] = found['last_date']
+    return pockets
+
+
+def revolut_pocket_label(pocket):
+    kind, currency = pocket.get('kind'), pocket.get('currency') or ''
+    if kind == 'credit':
+        return 'credit card'
+    if kind == 'fund':
+        return f'{currency} fund'.strip()
+    return f'{currency} pocket'.strip()
+
+
+# The pockets fetched on their own: a money-market fund's (the wallet feed leaves
+# out the USD/GBP ones, and every fund's daily returns), the credit card's (the
+# wallet feed only has its repayments) and one whose own request was pasted. Never
+# an ordinary vault or the current account: the wallet feed brings those, and their
+# own feeds reach back to moves the app holds in another form.
+REVOLUT_POCKET_KINDS = ('fund', 'credit', 'pasted')
+
+
+def revolut_sync_pockets(saved, on_file, wallet, pasted):
+    """{pocket id: {'kind', 'currency', 'synced', 'last_date', 'from'}}: the pockets
+    to fetch on their own, from every place that names one. `from` is where the id
+    came from (the first of: saved by an earlier sync, the files, the wallet
+    endpoint, the pasted cURL)."""
+    pockets = {}
+
+    def add(pocket_id, origin, **details):
+        if not pocket_id or details.get('kind') not in REVOLUT_POCKET_KINDS:
+            return
+        pocket = pockets.setdefault(str(pocket_id), {'from': origin})
+        for key, value in details.items():
+            if value and not pocket.get(key):
+                pocket[key] = value
+
+    for pocket_id, details in (saved or {}).items():
+        add(pocket_id, 'saved', **{key: details.get(key) for key in ('kind', 'currency', 'synced')})
+    for pocket_id, details in on_file.items():
+        add(pocket_id, 'files', **details)
+    for pocket in (wallet or {}).get('pockets', []):
+        add(pocket['id'], 'wallet', kind={'CREDIT': 'credit', 'SAVINGS_EXTERNAL': 'fund'}.get(pocket['type']),
+            currency=pocket['currency'])
+    add(pasted, 'curl', kind='pasted')
+    return pockets
+
+
+def revolut_scope_start(synced, fallback):
+    """First date to fetch for a wallet or pocket last fetched on `synced`."""
+    try:
+        return datetime.strptime(synced or '', '%Y-%m-%d').date() - timedelta(days=SYNC_FETCH_OVERLAP_DAYS)
+    except ValueError:
+        return fallback
+
+
+def sync_revolut_session(db, user_id, revolut_session, wallet, paths=None):
+    """Fetch everything one Revolut session reads and import it: the wallet, plus
+    every pocket that is fetched on its own (REVOLUT_POCKET_KINDS: the fund pockets
+    and the credit card), into one file. `wallet` is fetch_revolut_wallet's
+    answer (None when it gave none). What was fetched and until when is kept in
+    revolut.scopes (ids and dates only), so the next sync asks for a month, and a
+    pocket seen once is fetched every time."""
+    scopes = get_user_setting(db, user_id, 'revolut.scopes', None) or {}
+    today = datetime.now().date()
+    first_fetch = today - timedelta(days=REVOLUT_FIRST_FETCH_DAYS)
+    wallet_id = revolut_session['wallet_id'] or (wallet or {}).get('wallet_id') or scopes.get('wallet_id') or ''
+    pockets = revolut_sync_pockets(
+        scopes.get('pockets'), revolut_pockets_on_file(), wallet, revolut_session['pocket_id'])
+
+    by_leg = {}
+    fetched_scopes = []
+    warnings = []
+
+    def fetch(label, wallet_id='', pocket_id='', since=None):
+        rows = sync_connectors.fetch_revolut_transactions(
+            {**revolut_session, 'wallet_id': wallet_id, 'pocket_id': pocket_id}, since)
+        for transaction in rows:
+            leg_id = transaction.get('legId') or transaction.get('id')
+            if leg_id:
+                by_leg[leg_id] = transaction
+        fetched_scopes.append({'label': label, 'rows': len(rows)})
+        return rows
+
+    if wallet_id:
+        fetch('wallet', wallet_id=wallet_id, since=revolut_scope_start(
+            scopes.get('wallet_synced'), sync_fetch_start(db, user_id, 'rev', REVOLUT_FIRST_FETCH_DAYS)))
+
+    card_types = defaultdict(int)
+    saved_pockets = {}
+    for pocket_id, pocket in sorted(pockets.items()):
+        if pocket.get('synced'):
+            saved_pockets[pocket_id] = {key: pocket[key] for key in ('kind', 'currency', 'synced') if pocket.get(key)}
+        # A fund pocket on file continues from its newest day there; the card's
+        # rows on file are only the repayments the wallet feed shows.
+        on_file_start = revolut_scope_start(pocket.get('last_date') if pocket.get('kind') == 'fund' else '', first_fetch)
+        try:
+            rows = fetch(revolut_pocket_label(pocket), pocket_id=pocket_id,
+                         since=revolut_scope_start(pocket.get('synced'), on_file_start))
+        except SyncError as exc:
+            if exc.action == 'login':
+                raise
+            warnings.append((f'Revolut: the {revolut_pocket_label(pocket)} was not fetched ({exc})', 'warning'))
+            continue
+        for row in rows:
+            account = row.get('account') or {}
+            if account.get('id') != pocket_id:
+                continue
+            account_type = str(account.get('type') or '').upper()
+            if account_type == 'CREDIT':
+                pocket['kind'] = 'credit'
+                card_types[str(row.get('type') or '?')] += 1
+            elif account_type == 'SAVINGS_EXTERNAL':
+                pocket['kind'] = 'fund'
+            pocket['currency'] = pocket.get('currency') or str(row.get('currency') or '').upper()
+        fetched_scopes[-1]['label'] = revolut_pocket_label(pocket)
+        saved_pockets[pocket_id] = {
+            'synced': today.isoformat(),
+            **{key: pocket[key] for key in ('kind', 'currency') if pocket.get(key)},
+        }
+
+    if not fetched_scopes:
+        raise SyncError('Revolut did not name a wallet or a pocket to fetch. Click "See all" under the '
+                        'transactions in the Revolut window, or paste a cURL of that request.')
+    transactions = list(by_leg.values())
+    # Custom categories come as ids: Revolut's own names fill in the ones not
+    # named by hand on the Sync page (those win).
     custom_categories = get_user_setting(db, user_id, 'revolut.custom_categories', {}) or {}
+    newly_named = {
+        category_id: name
+        for category_id, name in sync_connectors.fetch_revolut_custom_categories(revolut_session).items()
+        if category_id not in custom_categories
+    }
+    custom_categories = {**custom_categories, **newly_named}
     csv_text, unknown = sync_connectors.revolut_transactions_to_csv(transactions, custom_categories)
     filename = save_sync_file('revolut', csv_text, 'sync')
-    messages = import_synced_source(db, user_id, 'revolut', filename, {'fetched': len(transactions)})
+    if newly_named:
+        set_user_setting(db, user_id, 'revolut.custom_categories', custom_categories)
+    # The file is on disk and every import reads it, so the next sync can start
+    # from today whether or not this import goes through.
+    set_user_setting(db, user_id, 'revolut.scopes', {
+        'wallet_id': wallet_id,
+        'wallet_synced': today.isoformat() if wallet_id else scopes.get('wallet_synced'),
+        'pockets': saved_pockets,
+    })
+    origins = defaultdict(int)
+    for pocket in pockets.values():
+        origins[pocket['from']] += 1
+    found = {
+        'fetched': len(transactions),
+        'scopes': fetched_scopes,
+        'pocket_ids_from': dict(origins),
+        'wallet_endpoint': bool(wallet),
+        'card_types': dict(card_types),
+        'categories_named': len(newly_named),
+        # What Revolut says each pocket holds now (minor units), by type and currency.
+        'pocket_balances': [
+            {'type': pocket['type'], 'currency': pocket['currency'], 'balance': pocket['balance']}
+            for pocket in (wallet or {}).get('pockets', []) if isinstance(pocket.get('balance'), (int, float))
+        ],
+    }
+    if paths is not None:
+        found['paths'] = list(paths)
+    messages = import_synced_source(db, user_id, 'revolut', filename, found)
+    pocket_labels = [scope['label'] for scope in fetched_scopes if scope['label'] != 'wallet']
+    if pocket_labels:
+        messages.insert(0, (
+            f"Revolut: fetched {'the wallet and ' if wallet_id else ''}{len(pocket_labels)} "
+            f"pocket{'' if len(pocket_labels) == 1 else 's'} on {'their' if len(pocket_labels) > 1 else 'its'} own "
+            f"({', '.join(pocket_labels)}).",
+            'info',
+        ))
+    if card_types and not (get_user_setting(db, user_id, 'bank_import.revolut', None) or {}).get('credit_account_id'):
+        messages.append((
+            f'Revolut credit card: {sum(card_types.values())} rows fetched but not booked. Pick a credit card '
+            'account for them on the Import page to book its purchases as spending.',
+            'info',
+        ))
+    if newly_named:
+        messages.append((
+            f"Revolut: named {len(newly_named)} custom categor{'y' if len(newly_named) == 1 else 'ies'} "
+            f"from Revolut ({', '.join(sorted(newly_named.values()))}).",
+            'info',
+        ))
+    messages += warnings
     if unknown:
         messages.append((
             f"Revolut: {len(unknown)} custom categor{'y' if len(unknown) == 1 else 'ies'} without a name "
             f"(imported uncategorised): {', '.join(unknown)}. Name them under Revolut custom categories.",
             'warning',
         ))
+    return messages
+
+
+def sync_revolut(db, user_id, curl_text):
+    """Sync Revolut with the session of a pasted cURL."""
+    revolut_session = sync_connectors.parse_revolut_curl(curl_text)
+    return sync_revolut_session(db, user_id, revolut_session, sync_connectors.fetch_revolut_wallet(revolut_session))
+
+
+def sync_revolut_browser(db, user_id):
+    """Sync Revolut with the session of a login in the window this opens. Blocks
+    until the user has logged in (or REVOLUT_LOGIN_TIMEOUT)."""
+    scopes = get_user_setting(db, user_id, 'revolut.scopes', None) or {}
+    captured = sync_connectors.capture_revolut_session(REVOLUT_PROFILE_DIR, scopes.get('wallet_id') or '')
+    return sync_revolut_session(db, user_id, captured['session'], captured['wallet'], captured['paths'])
+
+
+def run_revolut_sync_step(db, user_id, step):
+    """run_sync_step for a Revolut sync, whose messages are also kept
+    (sync.revolut_outcome) and shown on the Sync page: the login window keeps the
+    request open for minutes, and a page left meanwhile never shows its flashes."""
+    messages = run_sync_step('Revolut', step)
+    set_user_setting(db, user_id, 'sync.revolut_outcome', {
+        'at': datetime.now().isoformat(timespec='seconds'),
+        'messages': [[message, category] for message, category in messages],
+    })
+    db.commit()
     return messages
 
 
@@ -7611,6 +8073,8 @@ def sync_page():
         revolut_categories=revolut_categories,
         mintos=mintos,
         auto_sync=get_user_setting(db, current_user.id, 'sync.auto', None) or {},
+        revolut_browser_available=revolut_browser_available(),
+        revolut_outcome=get_user_setting(db, current_user.id, 'sync.revolut_outcome', None),
         enable_banking_configured=bool(
             os.environ.get('ENABLE_BANKING_APP_ID') and os.environ.get('ENABLE_BANKING_KEY_PATH')
         ),
@@ -7654,7 +8118,20 @@ def sync_revolut_route():
     if not curl_text.strip():
         flash('Paste the cURL of the Revolut transactions/last request first.', 'warning')
         return redirect(url_for('sync_page'))
-    flash_sync_messages(run_sync_step('Revolut', lambda: sync_revolut(db, current_user.id, curl_text)))
+    flash_sync_messages(run_revolut_sync_step(db, current_user.id, lambda: sync_revolut(db, current_user.id, curl_text)))
+    return redirect(url_for('sync_page'))
+
+
+@app.route('/sync/revolut/browser', methods=['POST'])
+@login_required
+def sync_revolut_browser_route():
+    """Open the Revolut login window and sync once logged in. The request waits
+    for the login, so the Sync page stays loading meanwhile."""
+    db = get_db()
+    if not revolut_browser_available():
+        flash('The Revolut login window is not available here. Paste a cURL instead.', 'warning')
+        return redirect(url_for('sync_page'))
+    flash_sync_messages(run_revolut_sync_step(db, current_user.id, lambda: sync_revolut_browser(db, current_user.id)))
     return redirect(url_for('sync_page'))
 
 
@@ -7870,7 +8347,9 @@ def sync_all():
     messages = []
     curl_text = request.form.get('curl', '')
     if curl_text.strip():
-        messages += run_sync_step('Revolut', lambda: sync_revolut(db, user_id, curl_text))
+        messages += run_revolut_sync_step(db, user_id, lambda: sync_revolut(db, user_id, curl_text))
+    elif request.form.get('revolut_window') and revolut_browser_available():
+        messages += run_revolut_sync_step(db, user_id, lambda: sync_revolut_browser(db, user_id))
     for source, label, step in unattended_sync_steps(db, user_id):
         messages += run_sync_step(label, step)
     if not messages:
@@ -7950,10 +8429,10 @@ def sync_import_folder(db, user_id, source, filename):
 
 
 def unattended_sync_steps(db, user_id):
-    """[(source, label, step)] for what syncs without anything pasted: Trade Republic
+    """[(source, label, step)] for what syncs with nobody there: Trade Republic
     once imported, every bank with an Enable Banking consent, and the file importers
-    with new files in their folder (folder_imports_pending). (Revolut needs a fresh
-    cURL each time.)"""
+    with new files in their folder (folder_imports_pending). (Revolut's wallet needs
+    a login each time.)"""
     steps = []
     for source, label, filename in folder_imports_pending(db, user_id):
         steps.append((source, label, lambda source=source, filename=filename:
