@@ -302,6 +302,9 @@ REVOLUT_BROWSER_PATHS = (
     r'C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe',
     r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
 )
+# The cookies by which Revolut recognises this browser, not who is logged in: the
+# only ones kept in the window's profile, so a login isn't a new device every time.
+REVOLUT_DEVICE_COOKIES = ('revo_device_id', 'revo_hardware_id')
 _revolut_window_lock = threading.Lock()
 _ID_SEGMENT_RE = re.compile(r'^(?:[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,}|\d{4,})$', re.IGNORECASE)
 
@@ -312,6 +315,17 @@ def revolut_browser_path():
     if configured:
         return configured
     return next((path for path in REVOLUT_BROWSER_PATHS if os.path.exists(path)), None)
+
+
+def revolut_device_cookies(cookies):
+    """Of a browser context's cookies, Revolut's device cookies, as add_cookies takes them."""
+    kept = []
+    for cookie in cookies:
+        domain = (cookie.get('domain') or '').lstrip('.')
+        if cookie.get('name') in REVOLUT_DEVICE_COOKIES and (domain == 'revolut.com' or domain.endswith('.revolut.com')):
+            kept.append({key: cookie[key] for key in ('name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite')
+                         if cookie.get(key) is not None})
+    return kept
 
 
 def revolut_api_url(url):
@@ -372,7 +386,8 @@ def capture_revolut_session(profile_dir, known_wallet_id='', timeout=REVOLUT_LOG
     Returns {'session', 'wallet', 'observed_pockets', 'paths'}: the session (with
     its wallet id), fetch_revolut_wallet's answer, the pocket ids and the masked
     API paths the page asked for. The profile's cookies are cleared before the
-    window closes, so no session stays on disk."""
+    window closes, all but Revolut's device cookies (REVOLUT_DEVICE_COOKIES), so no
+    session stays on disk."""
     try:
         from playwright.sync_api import Error as PlaywrightError
         from playwright.sync_api import sync_playwright
@@ -455,10 +470,13 @@ def capture_revolut_session(profile_dir, known_wallet_id='', timeout=REVOLUT_LOG
                 finally:
                     try:
                         # Leave Revolut's page first: while it runs it writes its
-                        # cookies back, and none may stay in the profile.
+                        # cookies back, and no session may stay in the profile.
                         for open_page in context.pages:
                             open_page.goto('about:blank')
+                        device_cookies = revolut_device_cookies(context.cookies())
                         context.clear_cookies()
+                        if device_cookies:
+                            context.add_cookies(device_cookies)
                         context.close()
                     except PlaywrightError:
                         pass  # the window was already closed

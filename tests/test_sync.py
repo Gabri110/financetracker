@@ -2128,3 +2128,21 @@ def test_a_revolut_refund_in_the_bank_feed_takes_its_purchase_s_category(db, use
     assert result['bank_feed_categorized'] == 1
     assert categories_of(db)['rvb_back'] == ('income', 'Home')
     assert 'rev_w-back' not in categories_of(db)  # the wallet's own row is the bank feed's
+
+
+def test_only_revolut_s_device_cookies_stay_in_the_login_window_s_profile():
+    cookies = [
+        {'name': 'revo_device_id', 'value': 'dev-1', 'domain': '.revolut.com', 'path': '/', 'expires': 1999999999.5,
+         'httpOnly': False, 'secure': True, 'sameSite': 'Lax'},
+        {'name': 'revo_hardware_id', 'value': 'hw-1', 'domain': 'app.revolut.com', 'path': '/', 'expires': -1,
+         'httpOnly': False, 'secure': True, 'sameSite': 'None'},
+        {'name': 'token', 'value': 'the session', 'domain': '.revolut.com', 'path': '/', 'expires': -1,
+         'httpOnly': True, 'secure': True, 'sameSite': 'Lax'},
+        {'name': 'revo_device_id', 'value': 'elsewhere', 'domain': 'notrevolut.com', 'path': '/'},
+        {'name': 'revo_device_id', 'value': 'elsewhere', 'domain': 'revolut.com.evil.example', 'path': '/'},
+    ]
+    kept = sync_connectors.revolut_device_cookies(cookies)
+    assert [(cookie['name'], cookie['value'], cookie['domain']) for cookie in kept] == [
+        ('revo_device_id', 'dev-1', '.revolut.com'), ('revo_hardware_id', 'hw-1', 'app.revolut.com')]
+    assert kept[0] == cookies[0]
+    assert 'the session' not in str(kept)

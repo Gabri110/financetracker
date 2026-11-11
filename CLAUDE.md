@@ -161,7 +161,8 @@ folders) on the `/data` volume.
   Bankinter/ING/Revolut (Enable Banking PSD2).
   Revolut's session comes from `capture_revolut_session` ("Log in and sync": Playwright opens an
   installed Chromium browser on the profile `instance/revolut_browser`, reads the headers of the
-  page's first logged-in request and clears every cookie before closing; the `browser`
+  page's first logged-in request and clears every cookie before closing but Revolut's two device
+  cookies, `REVOLUT_DEVICE_COOKIES`, so a login isn't a new device each time; the `browser`
   dependency group, left out of Docker) or `parse_revolut_curl`. Either way
   `sync_revolut_session` fetches the wallet plus every pocket fetched on its own, into one file:
   only the fund pockets and the credit card (`REVOLUT_POCKET_KINDS`), named by `revolut.scopes`
@@ -219,7 +220,7 @@ folders) on the `/data` volume.
   Enable Banking consent, sync status).
 - Credentials that open the bank accounts never belong in the repo or in a chat: the Revolut
   session (a login window's or a pasted cURL's: used once, never stored; the window's profile
-  `instance/revolut_browser` keeps no cookies), `~/.pytr/` (pytr's phone, PIN and cookies), the
+  `instance/revolut_browser` keeps only Revolut's device cookies, no session), `~/.pytr/` (pytr's phone, PIN and cookies), the
   Enable Banking `.pem`, `instance/secret_key`. The local `.claude/settings.json` denies Claude
   Read access to them; `.git/hooks/pre-commit` refuses data and key files.
 - `.git/hooks/pre-push` (local, not versioned) runs `.git/hooks/scan_push.py` on the commits

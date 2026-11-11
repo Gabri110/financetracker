@@ -108,8 +108,10 @@ do, so treat them like passwords:
 
 - **The Revolut session** (from the login window, or a pasted cURL) is used for one sync and
   never stored. The login window has its own browser profile in `instance/revolut_browser/`
-  (owner-only, gitignored); its cookies are all cleared before it closes, so no session stays on
-  disk. Delete the folder to remove the profile. A cURL carries your web session cookie: log out
+  (owner-only, gitignored); its cookies are cleared before it closes, so no session stays on
+  disk. Only the two cookies by which Revolut recognises the browser (`revo_device_id`,
+  `revo_hardware_id`) are kept, so each login isn't treated as a new device. Delete the folder
+  to remove the profile. A cURL carries your web session cookie: log out
   at app.revolut.com after syncing so that session ends, and never paste the cURL anywhere else
   (a chat, an issue, a note).
 - **`~/.pytr/`** is where pytr keeps your Trade Republic phone number, PIN and session cookies
