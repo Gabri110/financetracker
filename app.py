@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 import sqlite3
+import ssl
 import hashlib
 import threading
 import time
@@ -24,6 +25,7 @@ from urllib import request as urllib_request
 from urllib.parse import quote_plus, parse_qs, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
+import certifi
 from flask import Flask, render_template, request, redirect, url_for, flash, g, jsonify, send_file, abort
 from flask import has_app_context, session
 import sync_connectors
@@ -906,7 +908,16 @@ class HttpsOnlyRedirectHandler(urllib_request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-HTTPS_OPENER = urllib_request.build_opener(HttpsOnlyRedirectHandler)
+def https_context():
+    """The system's root certificates plus certifi's (Mozilla's): uv's Python reads
+    /etc/ssl/cert.pem on macOS, which lacks newer roots such as the ECB's."""
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
+HTTPS_OPENER = urllib_request.build_opener(
+    HttpsOnlyRedirectHandler, urllib_request.HTTPSHandler(context=https_context()))
 
 
 def fetch_url_bytes(url_or_request):

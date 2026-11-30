@@ -2,8 +2,10 @@
 import csv
 import io
 import re
+import ssl
 import zipfile
 
+import certifi
 import openpyxl
 import pytest
 
@@ -636,3 +638,10 @@ def test_find_aspsp_refuses_a_substring_match(monkeypatch):
     monkeypatch.setattr(client, '_request', lambda *a, **k: {'aspsps': [{'name': 'Banking Circle'}]}, raising=False)
     with pytest.raises(SyncError):
         client.find_aspsp('ING', 'ES')
+
+
+def test_https_context_verifies_and_trusts_certifi_roots():
+    context = ft.https_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    bundle = ssl.create_default_context(cafile=certifi.where())
+    assert set(bundle.get_ca_certs(binary_form=True)) <= set(context.get_ca_certs(binary_form=True))
