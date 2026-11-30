@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from '_macros.html' import income_split_card, savings_card %}
+{% from '_macros.html' import income_split_card, savings_card, value_vs_invested_chart %}
 
 {% block title %}Overview - Personal Finance{% endblock %}
 
@@ -356,25 +356,7 @@ new Chart(document.getElementById('allocationChart'), {
 {% endif %}
 
 {% if history_points | length > 1 %}
-new Chart(document.getElementById('historyChart'), {
-    type: 'line',
-    data: {
-        labels: {{ history_points | map(attribute='date') | list | tojson }},
-        datasets: [
-            {label: 'Value', data: {{ history_points | map(attribute='value') | list | tojson }},
-             borderColor: '#3498db', backgroundColor: 'rgba(52, 152, 219, 0.15)', fill: true, tension: 0.2, pointRadius: 0},
-            {label: 'Invested', data: {{ history_points | map(attribute='invested') | list | tojson }},
-             borderColor: '#7f8c8d', borderDash: [5, 4], tension: 0.2, pointRadius: 0}
-        ]
-    },
-    options: {
-        responsive: true,
-        interaction: {mode: 'index', intersect: false},
-        plugins: {legend: {position: 'bottom'},
-                  tooltip: {callbacks: {label: (ctx) => ctx.dataset.label + ': ' + money(ctx.parsed.y)}}},
-        scales: {y: {ticks: {callback: money}}}
-    }
-});
+{{ value_vs_invested_chart(history_points) }}
 {% endif %}
 </script>
 {% endblock %}

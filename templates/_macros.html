@@ -106,3 +106,39 @@
     {{ '+' if value > 0 else '-' if value < 0 }}{{ format_currency(value | abs, trans.account_currency) }}
 </{{ tag }}>
 {% endmacro %}
+
+{# Value against invested capital (portfolio_history_points) on #historyChart. The x axis
+   counts days, so days without a record leave their real width. Use inside <script>;
+   needs money(). #}
+{% macro value_vs_invested_chart(points) %}
+(function () {
+    const points = {{ points | tojson }};
+    const day = (date) => Date.parse(date) / 86400000;  // 'YYYY-MM-DD' is read as UTC
+    const label = (value) => new Date(value * 86400000).toLocaleDateString('en-GB',
+        {day: 'numeric', month: 'short', year: '2-digit', timeZone: 'UTC'});
+    const series = (key) => points.map((point) => ({x: day(point.date), y: point[key]}));
+    new Chart(document.getElementById('historyChart'), {
+        type: 'line',
+        data: {
+            datasets: [
+                {label: 'Value', data: series('value'), borderColor: '#3498db',
+                 backgroundColor: 'rgba(52, 152, 219, 0.15)', fill: true, pointRadius: 2},
+                {label: 'Invested', data: series('invested'), borderColor: '#7f8c8d',
+                 borderDash: [5, 4], pointRadius: 2}
+            ]
+        },
+        options: {
+            responsive: true,
+            interaction: {mode: 'index', intersect: false},
+            plugins: {legend: {position: 'bottom'},
+                      tooltip: {callbacks: {title: (items) => label(items[0].parsed.x),
+                                            label: (ctx) => ctx.dataset.label + ': ' + money(ctx.parsed.y)}}},
+            scales: {
+                x: {type: 'linear', min: day(points[0].date), max: day(points[points.length - 1].date),
+                    ticks: {precision: 0, maxTicksLimit: 6, callback: label}},
+                y: {ticks: {callback: money}}
+            }
+        }
+    });
+})();
+{% endmacro %}
