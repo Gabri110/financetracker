@@ -208,3 +208,54 @@ def test_expense_categories_get_a_spending_group(client, db, user_id):
     assert 'value="optimizable" selected' in client.get(f'/categories/{rent}/edit').get_data(as_text=True)
     client.post(f'/categories/{rent}/edit', data={'name': 'Rent', 'category_type': 'income', 'expense_group': 'optimizable'})
     assert group('Rent') is None  # only expense categories have one
+
+
+def clear_page_keys(client):
+    """{key: category name} as the Clear page's buttons carry them."""
+    import re
+    html = client.get('/clear').get_data(as_text=True)
+    buttons = re.findall(r'data-category-name="([^"]+)"\s+data-shortcut="(\d)"', html)
+    return {int(key): name for name, key in buttons}
+
+
+def test_clear_page_keys_can_be_reassigned(client, db, user_id):
+    account_id = make_account(db, user_id)
+    db.execute('DELETE FROM categories WHERE user_id = ?', (user_id,))
+    names = [f'Expense {number:02d}' for number in range(1, 12)]
+    ids = {name: db.execute(
+        "INSERT INTO categories (user_id, name, category_type) VALUES (?, ?, 'expense')", (user_id, name),
+    ).lastrowid for name in names}
+    transfer_id = db.execute(
+        "INSERT INTO categories (user_id, name, category_type) VALUES (?, 'Own accounts', 'transfer')", (user_id,),
+    ).lastrowid
+    db.execute(
+        '''INSERT INTO transactions (user_id, account_id, transaction_type, amount, date)
+           VALUES (?, ?, 'expense', 5, '2026-01-10')''',
+        (user_id, account_id),
+    )
+    db.commit()
+
+    # Without anything saved: the first nine expense categories by name.
+    assert clear_page_keys(client) == {key: names[key - 1] for key in range(1, 10)}
+
+    # A category without a key takes key 8; the one that had it is left without.
+    client.post('/clear/shortcut', data={'key': '8', 'category_id': ids['Expense 11']})
+    keys = clear_page_keys(client)
+    assert keys[8] == 'Expense 11' and 'Expense 08' not in keys.values()
+    assert [keys[key] for key in (1, 7, 9)] == ['Expense 01', 'Expense 07', 'Expense 09']
+
+    # A category that already has a key swaps with the one it replaces.
+    client.post('/clear/shortcut', data={'key': '1', 'category_id': ids['Expense 11']})
+    keys = clear_page_keys(client)
+    assert keys[1] == 'Expense 11' and keys[8] == 'Expense 01'
+
+    # Refused: a key out of range, a transfer category, another user's id.
+    for data in ({'key': '0', 'category_id': ids['Expense 02']}, {'key': '2', 'category_id': transfer_id},
+                 {'key': '2', 'category_id': 99999}, {'key': 'x', 'category_id': ''}):
+        client.post('/clear/shortcut', data=data)
+    assert clear_page_keys(client) == keys
+
+    # A deleted category frees its key for the next expense category without one.
+    db.execute('DELETE FROM categories WHERE id = ?', (ids['Expense 11'],))
+    db.commit()
+    assert clear_page_keys(client)[1] == 'Expense 08'

@@ -123,16 +123,15 @@
                 <div class="card-body">
                     <div class="mb-2"><strong>Expenses:</strong></div>
                     <div class="d-flex flex-wrap mb-3">
-                        {% set expense_index = namespace(value=1) %}
                         {% for cat in categories if cat.category_type == 'expense' %}
                         <button class="btn btn-outline-secondary btn-sm category-btn"
                                 data-category-id="{{ cat.id }}"
                                 data-category-name="{{ cat.name }}"
+                                {% if shortcuts.get(cat.id) %}data-shortcut="{{ shortcuts[cat.id] }}"{% endif %}
                                 style="border-color: {{ cat.color }}; color: {{ cat.color }};">
                             {{ cat.icon }} {{ cat.name }}
-                            {% if expense_index.value <= 9 %}
-                            <span class="keyboard-hint">{{ expense_index.value }}</span>
-                            {% set expense_index.value = expense_index.value + 1 %}
+                            {% if shortcuts.get(cat.id) %}
+                            <span class="keyboard-hint">{{ shortcuts[cat.id] }}</span>
                             {% endif %}
                         </button>
                         {% endfor %}
@@ -143,11 +142,36 @@
                         {% for cat in categories if cat.category_type == 'income' %}
                         <button class="btn btn-outline-success btn-sm category-btn"
                                 data-category-id="{{ cat.id }}"
-                                data-category-name="{{ cat.name }}">
+                                data-category-name="{{ cat.name }}"
+                                {% if shortcuts.get(cat.id) %}data-shortcut="{{ shortcuts[cat.id] }}"{% endif %}>
                             {{ cat.icon }} {{ cat.name }}
+                            {% if shortcuts.get(cat.id) %}
+                            <span class="keyboard-hint">{{ shortcuts[cat.id] }}</span>
+                            {% endif %}
                         </button>
                         {% endfor %}
                     </div>
+
+                    <form method="post" action="{{ url_for('set_clear_shortcut') }}" class="row g-1 align-items-center mt-3">
+                        <div class="col-auto">
+                            <label for="shortcut-key" class="col-form-label col-form-label-sm">Key</label>
+                        </div>
+                        <div class="col-auto">
+                            <select name="key" id="shortcut-key" class="form-select form-select-sm">
+                                {% for key in range(1, 10) %}
+                                <option value="{{ key }}">{{ key }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col">
+                            <select name="category_id" class="form-select form-select-sm" aria-label="Category for the key">
+                                {{ category_optgroups(categories, None, ('expense', 'income')) }}
+                            </select>
+                        </div>
+                        <div class="col-auto">
+                            <button type="submit" class="btn btn-outline-secondary btn-sm">Set key</button>
+                        </div>
+                    </form>
                 </div>
             </div>
 
@@ -422,12 +446,9 @@ document.addEventListener('DOMContentLoaded', function() {
             case '1': case '2': case '3': case '4': case '5':
             case '6': case '7': case '8': case '9':
                 e.preventDefault();
-                const index = parseInt(e.key) - 1;
-                const expenseBtns = Array.from(categoryBtns).filter(btn =>
-                    btn.closest('.card-body').querySelector('strong')?.textContent.includes('Expenses')
-                );
-                if (expenseBtns[index]) {
-                    selectCategory(expenseBtns[index].dataset.categoryId, expenseBtns[index].dataset.categoryName);
+                const shortcutBtn = Array.from(categoryBtns).find(btn => btn.dataset.shortcut === e.key);
+                if (shortcutBtn) {
+                    selectCategory(shortcutBtn.dataset.categoryId, shortcutBtn.dataset.categoryName);
                 }
                 break;
         }

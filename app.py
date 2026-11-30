@@ -9371,10 +9371,61 @@ def clear_transactions():
         ORDER BY t.date DESC, t.id DESC
     ''', (current_user.id,)).fetchall()
 
-    categories = db.execute('SELECT * FROM categories WHERE user_id = ? ORDER BY category_type, name',
-                           (current_user.id,)).fetchall()
+    categories = clear_page_categories(db, current_user.id)
+    shortcuts = {category_id: key
+                 for key, category_id in enumerate(clear_shortcuts(db, current_user.id, categories), start=1)
+                 if category_id}
 
-    return render_template('clear.html', transactions=transactions, categories=categories)
+    return render_template('clear.html', transactions=transactions, categories=categories, shortcuts=shortcuts)
+
+
+CLEAR_SHORTCUT_KEYS = 9
+
+
+def clear_page_categories(db, user_id):
+    return db.execute('SELECT * FROM categories WHERE user_id = ? ORDER BY category_type, name',
+                      (user_id,)).fetchall()
+
+
+def clear_shortcuts(db, user_id, categories):
+    """The Clear page's digit keys: the category id of each key 1-9 (None when there
+    are fewer categories). The keys saved in clear.shortcuts come first; a key with
+    nothing saved, or whose category is gone, takes the next expense category in
+    page order that has no key yet."""
+    assignable = {cat['id'] for cat in categories if cat['category_type'] in ('expense', 'income')}
+    saved = get_user_setting(db, user_id, 'clear.shortcuts', None)
+    keys = [None] * CLEAR_SHORTCUT_KEYS
+    for index, category_id in enumerate((saved if isinstance(saved, list) else [])[:CLEAR_SHORTCUT_KEYS]):
+        if category_id in assignable and category_id not in keys:
+            keys[index] = category_id
+    unused = (cat['id'] for cat in categories if cat['category_type'] == 'expense' and cat['id'] not in keys)
+    return [category_id or next(unused, None) for category_id in keys]
+
+
+@app.route('/clear/shortcut', methods=['POST'])
+@login_required
+def set_clear_shortcut():
+    """Give a digit key of the Clear page to a category. The category that had the
+    key takes the new one's old key, or is left without one."""
+    db = get_db()
+    categories = clear_page_categories(db, current_user.id)
+    keys = clear_shortcuts(db, current_user.id, categories)
+    try:
+        key = int(request.form.get('key', ''))
+        category_id = int(request.form.get('category_id', ''))
+    except ValueError:
+        key = category_id = 0
+    assignable = {cat['id']: cat for cat in categories if cat['category_type'] in ('expense', 'income')}
+    if not 1 <= key <= CLEAR_SHORTCUT_KEYS or category_id not in assignable:
+        flash('Choose a key from 1 to 9 and one of your categories.', 'danger')
+        return redirect(url_for('clear_transactions'))
+    if category_id in keys:
+        keys[keys.index(category_id)] = keys[key - 1]
+    keys[key - 1] = category_id
+    set_user_setting(db, current_user.id, 'clear.shortcuts', keys)
+    db.commit()
+    flash(f"Key {key} now assigns {assignable[category_id]['name']}.", 'success')
+    return redirect(url_for('clear_transactions'))
 
 
 @app.route('/api/transaction/<int:transaction_id>/categorize', methods=['POST'])
